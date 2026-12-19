@@ -16,6 +16,95 @@ To get started with the Nexus zkVM, check out the [Getting Started](https://docs
 
 *The Nexus zkVM is in an experimental stage and is not currently recommended for production use.*
 
+## Experimental Proof-of-Useful-Work Layer 1
+
+This fork includes an independent, experimental Layer 1 consensus core in
+[`chain`](./chain). It is not the official Nexus network and does not imply
+ownership of or affiliation with `nexus.xyz`.
+
+Instead of spending energy on arbitrary hash puzzles, a block must contain at
+least one valid Nexus zkVM proof for a bounty-backed computation:
+
+1. A requester signs and publishes a job containing a Nexus RISC-V program,
+   public input, bounty, and transaction fee.
+2. A miner executes the program and generates a Stwo proof with associated data
+   binding it to the chain ID, job ID, and miner address.
+3. Every validator reconstructs the public execution statement and verifies the
+   proof with the Nexus core verifier.
+4. A valid block transfers the bounty and fees to the miner and issues the
+   configured block reward without exceeding the maximum supply.
+
+The current local-chain milestone includes:
+
+- Ed25519-signed transfers and job transactions with replay-protected nonces.
+- Deterministic block, transaction, job, program, and commitment hashes.
+- Bounty escrow, account balances, transaction fees, block rewards, and a hard
+  supply cap.
+- One-time job completion and proof replay protection.
+- A real serialized Stwo-proof adapter at the consensus verification boundary.
+- Atomic state transitions: an invalid signature, proof, nonce, balance,
+  commitment, timestamp, or reward leaves chain state unchanged.
+
+The crate is currently an in-memory consensus engine. A public network still
+requires hardened fork choice and finality, key management, and adversarial
+review.
+
+### Public Testnet Node
+
+The [`nexus-node`](./node) crate adds a persistent, internet-facing alpha
+testnet node:
+
+- Append-only block storage with consensus replay on restart.
+- Transaction and useful-work proof mempools.
+- Peer registration, periodic peer catch-up, and accepted-block gossip.
+- JSON APIs for status, blocks, transactions, work claims, mining, and peers.
+- A disclosed 5% treasury share of newly issued block rewards. Job bounties and
+  transaction fees are paid entirely to miners.
+
+NXG uses eight decimal places. The example testnet has a maximum supply of
+21,000,000 NXG, a 50 NXG block reward, and a 5% treasury share. These parameters
+are experimental and testnet NXG has no represented monetary value.
+
+Install the x86_64 Linux testnet prerelease:
+
+```shell
+curl -LO https://github.com/davisyoda1-prog/nexus-Gold-coin/releases/download/v0.1.0-testnet.1/nexus-gold-testnet-linux-x86_64.tar.gz
+mkdir -p ~/nexus-gold-installer
+tar -xzf nexus-gold-testnet-linux-x86_64.tar.gz -C ~/nexus-gold-installer
+cd ~/nexus-gold-installer/nexus-gold-x86_64
+./install.sh
+source ~/.bashrc
+nexus-node --config "$HOME/nexus-gold/nexus-node.json"
+```
+
+The example faucet and treasury keys are public test vectors. **Replace the
+treasury address with an Ed25519 public key you control before operating a
+network. Never use the example keys for anything of value.** Set `public_url` to
+the externally reachable URL of the node and add bootstrap URLs to `peers`.
+Every node joining the same network must use identical economic and genesis
+settings.
+
+Core endpoints:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Liveness probe |
+| `GET` | `/v1/status` | Height, tip, supply, peers, and mempool sizes |
+| `GET` | `/v1/blocks/{height}` | Retrieve a block |
+| `POST` | `/v1/blocks` | Validate, persist, and gossip a block |
+| `POST` | `/v1/transactions` | Submit a signed transfer or job |
+| `POST` | `/v1/work` | Submit a useful-work proof claim |
+| `GET` | `/v1/mempool` | Retrieve transactions and work for mining |
+| `POST` | `/v1/mine` | Assemble and verify a block from local mempools |
+| `GET/POST` | `/v1/peers` | List or register peer URLs |
+
+This is suitable for an alpha public testnet, not a value-bearing mainnet. The
+current chain accepts only blocks extending its exact tip and does not resolve
+competing forks. Mainnet requires a specified fork-choice/finality protocol,
+rate limiting at the reverse proxy, TLS, secure wallet tooling, independent
+security and economic audits, operational monitoring, and applicable legal and
+tax review.
+
 ### The Nexus Ethos: Assurance through Open Science
 
 We believe a zkVM must provide an efficient proving mechanism without compromising on security and correctness. A zkVM cannot provide transparency without being transparent itself. Every component of a zkVM should be powered by fully and publicly specified cryptographic components, with careful analysis of security and performance.
