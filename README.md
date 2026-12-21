@@ -114,12 +114,16 @@ Core endpoints:
 | `POST` | `/v1/mine` | Assemble and verify a block from local mempools |
 | `GET/POST` | `/v1/peers` | List or register peer URLs |
 
+The approved public-testnet fork-choice and finality rules are specified in
+[docs/consensus.md](docs/consensus.md). The design requires exactly one verified
+useful-work proof per block, follows the longest valid branch, and locally
+finalizes blocks after 64 descendants.
+
 This is suitable for an alpha public testnet, not a value-bearing mainnet. The
-current chain accepts only blocks extending its exact tip and does not resolve
-competing forks. Mainnet requires a specified fork-choice/finality protocol,
-rate limiting at the reverse proxy, TLS, secure wallet tooling, independent
-security and economic audits, operational monitoring, and applicable legal and
-tax review.
+current node still accepts only blocks extending its exact tip; implementation
+of the specified fork-choice rules is the next milestone. Mainnet additionally
+requires rate limiting, TLS, independent security and economic audits,
+operational monitoring, and applicable legal and tax review.
 
 ### The Nexus Ethos: Assurance through Open Science
 
