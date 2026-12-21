@@ -53,21 +53,24 @@ jobs:
       - name: Run `cargo check` for native target
         run: |
           # only need to build guest binaries once
-          NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --all-features --all-targets --workspace --exclude example
-          cargo check --all-features --all-targets --examples --workspace --exclude example
+          NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --all-features --all-targets --workspace --exclude example --exclude nexus-sdk
+          cargo check --all-features --all-targets --examples --workspace --exclude example --exclude nexus-sdk
+          NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --package nexus-sdk --all-targets --features legacy-nova,legacy-hypernova
           cd prover-benches && cargo check --benches --workspace
 
       - name: Run `cargo check` for riscv32im-unknown-none-elf target (examples)
         run: cargo check --package example --target riscv32im-unknown-none-elf
 
       - name: Run `cargo clippy`
-        run: cargo clippy --no-deps --all-targets --all-features
+        run: |
+          cargo clippy --no-deps --all-targets --all-features --workspace --exclude nexus-sdk
+          cargo clippy --no-deps --package nexus-sdk --all-targets --features legacy-nova,legacy-hypernova
 
   tests:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        crate: [nexus-common, nexus-vm, nexus-vm-prover, nexus-vm-prover2, testing-framework, nexus-precompiles]
+        crate: [nexus-chain, nexus-common, nexus-node, nexus-vm, nexus-vm-prover, nexus-vm-prover2, testing-framework, nexus-precompiles]
     steps:
       - uses: actions/checkout@v6
 

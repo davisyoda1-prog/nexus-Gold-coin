@@ -154,9 +154,11 @@ To see more example of using the SDK, check out [the examples folder](./examples
 
 ### 4. Run in legacy mode
 
-In addition the Stwo-based Nexus zkVM 3.0 prover, the SDK also supports a _legacy mode_ that uses the Nova, HyperNova, and (experimentally) Jolt-based Nexus zkVM 2.0 machine. This machine uses a different runtime and requires additional configuration on the host side due to the use of public parameters and reference strings.
+In addition the Stwo-based Nexus zkVM 3.0 prover, the SDK also supports a _legacy mode_ that uses the Nova and HyperNova-based Nexus zkVM 2.0 machine. This machine uses a different runtime and requires additional configuration on the host side due to the use of public parameters and reference strings.
 
-To use the legacy mode, you must first activate the appropriate feature for the `nexus-sdk` dependency in the host program: `legacy-nova`, `legacy-hypernova`, or `legacy-jolt`. Examples of using legacy mode to prove [legacy guest programs](../examples/legacy) are provided in [the examples folder](./examples/).
+To use the legacy mode, you must first activate the appropriate feature for the `nexus-sdk` dependency in the host program: `legacy-nova` or `legacy-hypernova`. Examples of using legacy mode to prove [legacy guest programs](../examples/legacy) are provided in [the examples folder](./examples/).
+
+The experimental Jolt adapter source remains archived in this repository, but its historical external dependency is no longer publicly resolvable. The `legacy-jolt` feature is therefore not part of supported builds.
 
 To review the code used in the legacy mode, it corresponds to the [Nexus zkVM v0.2.4 release](https://github.com/nexus-xyz/nexus-zkvm/tree/releases/0.2.4).
 
