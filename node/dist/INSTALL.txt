@@ -1,0 +1,39 @@
+Nexus Gold Coin - Linux Public Testnet Alpha
+=============================================
+
+IMPORTANT
+---------
+This is experimental public-testnet software. Testnet NXG is not represented
+as having monetary value. This bundle is not the official nexus.xyz network.
+
+The included faucet and treasury addresses are public test vectors. Never use
+them for anything valuable. Replace the treasury address with an Ed25519 public
+key you control before operating your own network.
+
+INSTALL
+-------
+1. Verify the checksum file downloaded with the archive:
+
+   sha256sum -c nexus-gold-testnet-linux-<architecture>.tar.gz.sha256
+
+2. Extract the archive and enter its directory.
+
+3. Install:
+
+   ./install.sh
+
+4. Start the node:
+
+   nexus-node --config "$HOME/nexus-gold/nexus-node.json"
+
+5. In another terminal, check it:
+
+   curl http://127.0.0.1:8080/v1/status
+
+6. Stop the node with Ctrl+C.
+
+FILES AND DATA
+--------------
+Executable:  ~/.local/bin/nexus-node
+Config:      ~/nexus-gold/nexus-node.json
+Chain data:  ~/nexus-gold/data

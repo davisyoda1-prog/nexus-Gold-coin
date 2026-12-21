@@ -53,18 +53,18 @@ jobs:
       - name: Run `cargo check` for native target
         run: |
           # only need to build guest binaries once
-          NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --all-features --all-targets --workspace --exclude example --exclude nexus-sdk
-          cargo check --all-features --all-targets --examples --workspace --exclude example --exclude nexus-sdk
-          NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --package nexus-sdk --all-targets --features legacy-nova,legacy-hypernova
+          NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --locked --all-features --all-targets --workspace --exclude example --exclude nexus-sdk
+          cargo check --locked --all-features --all-targets --examples --workspace --exclude example --exclude nexus-sdk
+          NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --locked --package nexus-sdk --all-targets --features legacy-nova,legacy-hypernova
           cd prover-benches && cargo check --benches --workspace
 
       - name: Run `cargo check` for riscv32im-unknown-none-elf target (examples)
-        run: cargo check --package example --target riscv32im-unknown-none-elf
+        run: cargo check --locked --package example --target riscv32im-unknown-none-elf
 
       - name: Run `cargo clippy`
         run: |
-          cargo clippy --no-deps --all-targets --all-features --workspace --exclude nexus-sdk
-          cargo clippy --no-deps --package nexus-sdk --all-targets --features legacy-nova,legacy-hypernova
+          cargo clippy --locked --no-deps --all-targets --all-features --workspace --exclude nexus-sdk
+          cargo clippy --locked --no-deps --package nexus-sdk --all-targets --features legacy-nova,legacy-hypernova
 
   tests:
     runs-on: ubuntu-latest
@@ -100,10 +100,10 @@ jobs:
         run: echo "NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true" >> $GITHUB_ENV
 
       - name: Run tests for ${{ matrix.crate }}
-        run: cargo nextest run --package ${{ matrix.crate }} --cargo-profile ci-test --all-features --test-threads num-cpus
+        run: cargo nextest run --locked --package ${{ matrix.crate }} --cargo-profile ci-test --all-features --test-threads num-cpus
 
       - name: Run doc tests for ${{ matrix.crate }}
-        run: cargo test --package ${{ matrix.crate }} --doc
+        run: cargo test --locked --package ${{ matrix.crate }} --doc
 
   wasm-tests:
     runs-on: ubuntu-latest
@@ -138,7 +138,7 @@ jobs:
           echo "WASMTIME_BACKTRACE_DETAILS=1" >> $GITHUB_ENV
 
       - name: Run Tests in wasm32-wasip1 for ${{ matrix.crate }}
-        run: cargo test -p ${{ matrix.crate }} --target wasm32-wasip1 --profile ci-test
+        run: cargo test --locked -p ${{ matrix.crate }} --target wasm32-wasip1 --profile ci-test
 
   tests-sdk:
     runs-on: ubuntu-latest-m
@@ -165,7 +165,7 @@ jobs:
         run: echo "RUSTFLAGS=-D warnings" >> $GITHUB_ENV
 
       - name: Build cargo-nexus
-        run: cargo build -r -p cargo-nexus
+        run: cargo build --locked -r -p cargo-nexus
 
       - name: Run cargo-nexus
         run: target/release/cargo-nexus nexus host /tmp/nexus-host
