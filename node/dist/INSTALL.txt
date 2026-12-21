@@ -35,5 +35,20 @@ INSTALL
 FILES AND DATA
 --------------
 Executable:  ~/.local/bin/nexus-node
+Wallet:      ~/.local/bin/nexus-wallet
 Config:      ~/nexus-gold/nexus-node.json
 Chain data:  ~/nexus-gold/data
+
+WALLET
+------
+Create an encrypted wallet:
+
+   nexus-wallet create
+
+Show its address and testnet balance:
+
+   nexus-wallet address
+   nexus-wallet balance
+
+The wallet prompts for passwords interactively. Do not place passwords or
+private keys in shell commands, configuration files, screenshots, or chat.

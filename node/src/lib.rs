@@ -97,6 +97,7 @@ impl BlockStore {
         fs::create_dir_all(data_dir)?;
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(data_dir.join(BLOCK_LOG_FILE))?;
@@ -192,6 +193,7 @@ impl Node {
         Router::new()
             .route("/health", get(health))
             .route("/v1/status", get(status))
+            .route("/v1/accounts/{address}", get(account))
             .route("/v1/blocks/{height}", get(block_at))
             .route("/v1/blocks", post(submit_block))
             .route("/v1/transactions", post(submit_transaction))
@@ -368,6 +370,7 @@ async fn health() -> StatusCode {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StatusResponse {
+    pub chain_id: Hash,
     pub height: u64,
     pub tip: Hash,
     pub total_supply: u64,
@@ -379,6 +382,7 @@ pub struct StatusResponse {
 async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
     let chain = node.lock_chain()?;
     Ok(Json(StatusResponse {
+        chain_id: chain.chain_id(),
         height: chain.height(),
         tip: chain.tip(),
         total_supply: chain.total_supply(),
@@ -390,6 +394,26 @@ async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
             .read()
             .map_err(|_| NodeError::Internal("peer lock poisoned".into()))?
             .len(),
+    }))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AccountResponse {
+    pub address: String,
+    pub balance: u64,
+    pub next_nonce: u64,
+}
+
+async fn account(
+    State(node): State<Node>,
+    AxumPath(address): AxumPath<String>,
+) -> ApiResult<AccountResponse> {
+    let parsed = parse_address(&address)?;
+    let chain = node.lock_chain()?;
+    Ok(Json(AccountResponse {
+        address: hex::encode(parsed.0),
+        balance: chain.balance(parsed),
+        next_nonce: chain.next_nonce(parsed),
     }))
 }
 
@@ -693,13 +717,13 @@ mod tests {
             public_input: vec![],
             exit_code: 0,
         };
-        let transaction = Transaction::signed_job(&owner, job, 25, 3, 0).unwrap();
+        let mut chain = Chain::new(genesis(), MockVerifier).unwrap();
+        let transaction = Transaction::signed_job(&owner, chain.chain_id(), job, 25, 3, 0).unwrap();
         let claim = WorkClaim {
             job_id: transaction.id().unwrap(),
             public_output: vec![],
             proof: vec![],
         };
-        let mut chain = Chain::new(genesis(), MockVerifier).unwrap();
         let block = Block::new(1, chain.tip(), 1, miner, vec![transaction], vec![claim]).unwrap();
         let mut store = BlockStore::open(directory.path()).unwrap();
         let persisted = block.clone();

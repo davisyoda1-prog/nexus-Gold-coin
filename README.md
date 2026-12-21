@@ -60,6 +60,8 @@ testnet node:
 - JSON APIs for status, blocks, transactions, work claims, mining, and peers.
 - A disclosed 5% treasury share of newly issued block rewards. Job bounties and
   transaction fees are paid entirely to miners.
+- An encrypted `nexus-wallet` CLI for addresses, balances, signed transfers,
+  job publication, proof submission, and mining requests.
 
 NXG uses eight decimal places. The example testnet has a maximum supply of
 21,000,000 NXG, a 50 NXG block reward, and a 5% treasury share. These parameters
@@ -77,6 +79,19 @@ source ~/.bashrc
 nexus-node --config "$HOME/nexus-gold/nexus-node.json"
 ```
 
+In another terminal, create an encrypted testnet wallet:
+
+```shell
+nexus-wallet create
+nexus-wallet address
+nexus-wallet balance
+```
+
+Wallet private keys are encrypted with Argon2id-derived keys and
+XChaCha20-Poly1305. Wallet passwords are read from the terminal without echo and
+are never accepted as command-line arguments. The wallet file is created with
+owner-only permissions on Unix and existing wallets are never overwritten.
+
 The example faucet and treasury keys are public test vectors. **Replace the
 treasury address with an Ed25519 public key you control before operating a
 network. Never use the example keys for anything of value.** Set `public_url` to
@@ -90,6 +105,7 @@ Core endpoints:
 | --- | --- | --- |
 | `GET` | `/health` | Liveness probe |
 | `GET` | `/v1/status` | Height, tip, supply, peers, and mempool sizes |
+| `GET` | `/v1/accounts/{address}` | Retrieve a balance and next nonce |
 | `GET` | `/v1/blocks/{height}` | Retrieve a block |
 | `POST` | `/v1/blocks` | Validate, persist, and gossip a block |
 | `POST` | `/v1/transactions` | Submit a signed transfer or job |

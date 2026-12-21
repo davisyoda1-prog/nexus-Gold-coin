@@ -81,6 +81,7 @@ impl Job {
 /// The unsigned portion of a value transfer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Transfer {
+    pub chain_id: Hash,
     pub sender: Address,
     pub nonce: Nonce,
     pub recipient: Address,
@@ -91,6 +92,7 @@ pub struct Transfer {
 /// The unsigned portion of a request for useful zkVM work.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PublishJob {
+    pub chain_id: Hash,
     pub sender: Address,
     pub nonce: Nonce,
     pub job: Job,
@@ -114,12 +116,14 @@ pub enum Transaction {
 impl Transaction {
     pub fn signed_transfer(
         key: &SigningKey,
+        chain_id: Hash,
         recipient: Address,
         amount: Amount,
         fee: Amount,
         nonce: Nonce,
     ) -> Result<Self, ChainError> {
         let payload = Transfer {
+            chain_id,
             sender: key.into(),
             nonce,
             recipient,
@@ -132,12 +136,14 @@ impl Transaction {
 
     pub fn signed_job(
         key: &SigningKey,
+        chain_id: Hash,
         job: Job,
         bounty: Amount,
         fee: Amount,
         nonce: Nonce,
     ) -> Result<Self, ChainError> {
         let payload = PublishJob {
+            chain_id,
             sender: key.into(),
             nonce,
             job,
@@ -390,6 +396,10 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         self.state.total_supply
     }
 
+    pub fn chain_id(&self) -> Hash {
+        self.genesis.config.chain_id
+    }
+
     pub fn pending_job(&self, id: Hash) -> Option<&Job> {
         self.state.pending_jobs.get(&id).map(|pending| &pending.job)
     }
@@ -522,6 +532,13 @@ fn apply_transaction(
     transaction: &Transaction,
 ) -> Result<(), ChainError> {
     transaction.verify_signature()?;
+    let transaction_chain = match transaction {
+        Transaction::Transfer { payload, .. } => payload.chain_id,
+        Transaction::PublishJob { payload, .. } => payload.chain_id,
+    };
+    if transaction_chain != config.chain_id {
+        return Err(ChainError::InvalidChainId);
+    }
     let sender = transaction.sender();
     let expected_nonce = state.nonces.get(&sender).copied().unwrap_or(0);
     if transaction.nonce() != expected_nonce {
@@ -626,6 +643,8 @@ pub enum ChainError {
     SupplyCapExceeded,
     #[error("invalid transaction signature")]
     InvalidSignature,
+    #[error("transaction is signed for a different chain")]
+    InvalidChainId,
     #[error("invalid nonce: expected {expected}, received {actual}")]
     InvalidNonce { expected: Nonce, actual: Nonce },
     #[error("insufficient balance: {available} available, {required} required")]
@@ -730,7 +749,9 @@ mod tests {
         let miner = Address::from(&key(2));
         let mut chain = Chain::new(genesis((&owner).into()), MockVerifier).unwrap();
         let primary_job = job();
-        let publish = Transaction::signed_job(&owner, primary_job.clone(), 25, 3, 0).unwrap();
+        let publish =
+            Transaction::signed_job(&owner, chain.chain_id(), primary_job.clone(), 25, 3, 0)
+                .unwrap();
         let job_id = publish.id().unwrap();
 
         let claim = claim_for(job_id, &primary_job, miner, chain.genesis.config.chain_id);
@@ -750,7 +771,8 @@ mod tests {
         let owner = key(4);
         let miner = Address::from(&key(5));
         let mut chain = Chain::new(genesis((&owner).into()), MockVerifier).unwrap();
-        let mut publish = Transaction::signed_job(&owner, job(), 10, 0, 0).unwrap();
+        let mut publish =
+            Transaction::signed_job(&owner, chain.chain_id(), job(), 10, 0, 0).unwrap();
         if let Transaction::PublishJob { signature, .. } = &mut publish {
             signature[0] ^= 1;
         }
@@ -765,7 +787,8 @@ mod tests {
         ));
 
         let posted = job();
-        let tx = Transaction::signed_job(&owner, posted.clone(), 10, 0, 0).unwrap();
+        let tx =
+            Transaction::signed_job(&owner, chain.chain_id(), posted.clone(), 10, 0, 0).unwrap();
         let job_id = tx.id().unwrap();
         let bad_claim = WorkClaim {
             job_id,
@@ -812,7 +835,19 @@ mod tests {
         let recipient = Address::from(&key(7));
         let mut chain = Chain::new(genesis((&owner).into()), MockVerifier).unwrap();
 
-        let low_bounty = Transaction::signed_job(&owner, job(), 9, 0, 0).unwrap();
+        let wrong_chain =
+            Transaction::signed_transfer(&owner, Hash([0; 32]), recipient, 1, 0, 0).unwrap();
+        let fake_claim = WorkClaim {
+            job_id: Hash([0; 32]),
+            public_output: vec![],
+            proof: vec![],
+        };
+        assert!(matches!(
+            chain.mine_block(1, recipient, vec![wrong_chain], vec![fake_claim]),
+            Err(ChainError::InvalidChainId)
+        ));
+
+        let low_bounty = Transaction::signed_job(&owner, chain.chain_id(), job(), 9, 0, 0).unwrap();
         let fake_claim = WorkClaim {
             job_id: Hash([1; 32]),
             public_output: vec![],
@@ -823,7 +858,8 @@ mod tests {
             Err(ChainError::BountyTooSmall { .. })
         ));
 
-        let transfer = Transaction::signed_transfer(&owner, recipient, 600, 0, 0).unwrap();
+        let transfer =
+            Transaction::signed_transfer(&owner, chain.chain_id(), recipient, 600, 0, 0).unwrap();
         let fake_claim = WorkClaim {
             job_id: Hash([2; 32]),
             public_output: vec![],

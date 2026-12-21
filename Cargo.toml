@@ -9,6 +9,7 @@ members = [
     "core",
     "chain",
     "node",
+    "wallet",
     "sdk",
     "examples",
     "examples/legacy",
@@ -49,8 +50,12 @@ stwo-constraint-framework = { git = "https://github.com/starkware-libs/stwo", re
     "parallel",
 ] }
 tiny-keccak = { version = "2.0.2", features = ["keccak"] }
-ed25519-dalek = "2.1"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
 postcard = { version = "1.0.10", features = ["alloc", "use-std"], default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rpassword = "7.3"
 sha2 = "0.10"
 thiserror = "1.0.61"
 axum = "0.8"
@@ -60,6 +65,7 @@ serde_json = "1.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1.8"
 
 # This profile is used for CI tests. Optimized for faster compilation vs. absolute speed.
 [profile.ci-test]

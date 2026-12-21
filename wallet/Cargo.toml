@@ -1,0 +1,29 @@
+[package]
+name = "nexus-wallet"
+authors = { workspace = true }
+version = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+argon2.workspace = true
+chacha20poly1305.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+nexus-chain = { path = "../chain" }
+rand_core.workspace = true
+reqwest.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.13"
