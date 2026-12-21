@@ -16,7 +16,6 @@ zstd = { version = "0.12", default-features = false }
 
 nexus-config = { path = "../config", features = ["clap_derive"] }
 nexus-vm = { path = "../vm" }
-nexus-jolt = { path = "../jolt", optional = true }
 spartan = { path = "../spartan", package = "ark-spartan", optional = true }
 nexus-nova = { path = "../nova", optional = true }
 
@@ -45,6 +44,8 @@ parallel = [
 ]
 prover_hypernova = ["dep:nexus-nova", "dep:spartan"]
 prover_nova = ["dep:nexus-nova", "dep:spartan"]
-prover_jolt = ["dep:nexus-jolt"]
+# The historical Jolt source remains in this branch, but its external
+# nexus-xyz/jolt dependency is no longer publicly resolvable.
+prover_jolt = []
 
 partial_prove = []
