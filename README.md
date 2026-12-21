@@ -104,7 +104,7 @@ Core endpoints:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Liveness probe |
-| `GET` | `/v1/status` | Height, tip, supply, peers, and mempool sizes |
+| `GET` | `/v1/status` | Chain identity, height, finalized height, tip, supply, peers, and mempool sizes |
 | `GET` | `/v1/accounts/{address}` | Retrieve a balance and next nonce |
 | `GET` | `/v1/blocks/{height}` | Retrieve a block |
 | `POST` | `/v1/blocks` | Validate, persist, and gossip a block |

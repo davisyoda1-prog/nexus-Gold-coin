@@ -400,6 +400,10 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         self.genesis.config.chain_id
     }
 
+    pub fn genesis_hash(&self) -> Hash {
+        self.genesis_hash
+    }
+
     pub fn pending_job(&self, id: Hash) -> Option<&Job> {
         self.state.pending_jobs.get(&id).map(|pending| &pending.job)
     }
@@ -438,8 +442,8 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         }
         let available_jobs: BTreeSet<Hash> = next.pending_jobs.keys().copied().collect();
 
-        if block.work.is_empty() {
-            return Err(ChainError::MissingUsefulWork);
+        if block.work.len() != 1 {
+            return Err(ChainError::InvalidWorkCount(block.work.len()));
         }
         let mut claimed_in_block = BTreeSet::new();
         let mut bounties = 0_u64;
@@ -499,6 +503,37 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         self.state = next;
         self.blocks.push(block);
         Ok(hash)
+    }
+
+    pub fn validate_candidate(
+        &self,
+        blocks: Vec<Block>,
+        max_reorg_depth: Height,
+    ) -> Result<Option<Self>, ChainError>
+    where
+        V: Clone,
+    {
+        let mut candidate = Self::new(self.genesis.clone(), self.verifier.clone())?;
+        for block in blocks {
+            candidate.add_block(block)?;
+        }
+        if candidate.height() <= self.height() {
+            return Ok(None);
+        }
+        let common_height = self
+            .blocks
+            .iter()
+            .zip(candidate.blocks.iter())
+            .take_while(|(current, proposed)| current == proposed)
+            .count() as Height;
+        let reorg_depth = self.height() - common_height;
+        if reorg_depth > max_reorg_depth {
+            return Err(ChainError::ReorgTooDeep {
+                maximum: max_reorg_depth,
+                actual: reorg_depth,
+            });
+        }
+        Ok(Some(candidate))
     }
 
     fn validate_header(&self, block: &Block) -> Result<(), ChainError> {
@@ -661,8 +696,10 @@ pub enum ChainError {
     InvalidCommitment,
     #[error("block timestamp must be greater than its parent timestamp")]
     InvalidTimestamp,
-    #[error("a proof-of-useful-work block must complete at least one posted job")]
-    MissingUsefulWork,
+    #[error("a proof-of-useful-work block must contain exactly one claim, received {0}")]
+    InvalidWorkCount(usize),
+    #[error("reorganization depth {actual} exceeds the maximum {maximum}")]
+    ReorgTooDeep { maximum: Height, actual: Height },
     #[error("job {0:?} is unavailable or has already been completed")]
     JobUnavailable(Hash),
     #[error("useful-work proof is invalid: {0}")]
@@ -741,6 +778,28 @@ mod tests {
             public_output,
             proof: hash_bytes(&proof_input).0.to_vec(),
         }
+    }
+
+    fn mine_job(
+        chain: &mut Chain<MockVerifier>,
+        owner: &SigningKey,
+        miner: Address,
+        timestamp: u64,
+    ) {
+        let posted = job();
+        let transaction = Transaction::signed_job(
+            owner,
+            chain.chain_id(),
+            posted.clone(),
+            10,
+            0,
+            chain.next_nonce(owner.into()),
+        )
+        .unwrap();
+        let claim = claim_for(transaction.id().unwrap(), &posted, miner, chain.chain_id());
+        chain
+            .mine_block(timestamp, miner, vec![transaction], vec![claim])
+            .unwrap();
     }
 
     #[test]
@@ -847,6 +906,16 @@ mod tests {
             Err(ChainError::InvalidChainId)
         ));
 
+        let fake_claim = WorkClaim {
+            job_id: Hash([3; 32]),
+            public_output: vec![],
+            proof: vec![],
+        };
+        assert!(matches!(
+            chain.mine_block(1, recipient, vec![], vec![fake_claim.clone(), fake_claim]),
+            Err(ChainError::InvalidWorkCount(2))
+        ));
+
         let low_bounty = Transaction::signed_job(&owner, chain.chain_id(), job(), 9, 0, 0).unwrap();
         let fake_claim = WorkClaim {
             job_id: Hash([1; 32]),
@@ -885,5 +954,36 @@ mod tests {
             Chain::new(over_cap, MockVerifier),
             Err(ChainError::SupplyCapExceeded)
         ));
+    }
+
+    #[test]
+    fn selects_only_longer_branches_within_the_reorg_limit() {
+        let owner = key(8);
+        let owner_address = Address::from(&owner);
+        let mut current = Chain::new(genesis(owner_address), MockVerifier).unwrap();
+        mine_job(&mut current, &owner, owner_address, 1);
+        mine_job(&mut current, &owner, owner_address, 2);
+
+        let mut longer = Chain::new(genesis(owner_address), MockVerifier).unwrap();
+        mine_job(&mut longer, &owner, Address::from(&key(7)), 10);
+        mine_job(&mut longer, &owner, Address::from(&key(7)), 11);
+        mine_job(&mut longer, &owner, Address::from(&key(7)), 12);
+
+        assert!(matches!(
+            current.validate_candidate(longer.blocks().to_vec(), 1),
+            Err(ChainError::ReorgTooDeep {
+                maximum: 1,
+                actual: 2
+            })
+        ));
+        let selected = current
+            .validate_candidate(longer.blocks().to_vec(), 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.tip(), longer.tip());
+        assert!(selected
+            .validate_candidate(current.blocks().to_vec(), 64)
+            .unwrap()
+            .is_none());
     }
 }

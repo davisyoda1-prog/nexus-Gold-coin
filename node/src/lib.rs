@@ -29,6 +29,7 @@ const BLOCK_LOG_FILE: &str = "blocks.postcard";
 const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEMPOOL_ITEMS: usize = 10_000;
 const MAX_PEERS: usize = 256;
+const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NodeConfig {
@@ -46,10 +47,16 @@ pub struct NodeConfig {
     pub treasury_share_percent: u8,
     #[serde(default = "default_sync_interval")]
     pub sync_interval_seconds: u64,
+    #[serde(default = "default_max_reorg_depth")]
+    pub max_reorg_depth: u64,
 }
 
 fn default_sync_interval() -> u64 {
     10
+}
+
+fn default_max_reorg_depth() -> u64 {
+    64
 }
 
 impl NodeConfig {
@@ -90,18 +97,20 @@ fn parse_address(value: &str) -> Result<Address, NodeError> {
 
 struct BlockStore {
     file: File,
+    path: PathBuf,
 }
 
 impl BlockStore {
     fn open(data_dir: &Path) -> Result<Self, NodeError> {
         fs::create_dir_all(data_dir)?;
+        let path = data_dir.join(BLOCK_LOG_FILE);
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(data_dir.join(BLOCK_LOG_FILE))?;
-        Ok(Self { file })
+            .open(&path)?;
+        Ok(Self { file, path })
     }
 
     fn replay<V: UsefulWorkVerifier>(&mut self, chain: &mut Chain<V>) -> Result<(), NodeError> {
@@ -149,6 +158,27 @@ impl BlockStore {
             }
         }
     }
+
+    fn replace(&mut self, blocks: &[Block]) -> Result<(), NodeError> {
+        let temporary_path = self.path.with_extension("postcard.tmp");
+        let mut temporary = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary_path)?;
+        for block in blocks {
+            let bytes = postcard::to_stdvec(block)?;
+            if bytes.len() > MAX_BLOCK_BYTES {
+                return Err(NodeError::BlockTooLarge(bytes.len()));
+            }
+            temporary.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            temporary.write_all(&bytes)?;
+        }
+        temporary.sync_all()?;
+        fs::rename(&temporary_path, &self.path)?;
+        self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        Ok(())
+    }
 }
 
 struct NodeInner {
@@ -159,6 +189,7 @@ struct NodeInner {
     peers: RwLock<BTreeSet<String>>,
     client: reqwest::Client,
     public_url: String,
+    max_reorg_depth: u64,
 }
 
 #[derive(Clone)]
@@ -185,6 +216,7 @@ impl Node {
                 peers: RwLock::new(peers),
                 client: reqwest::Client::new(),
                 public_url: normalize_peer(&config.public_url)?,
+                max_reorg_depth: config.max_reorg_depth,
             }),
         })
     }
@@ -210,6 +242,7 @@ impl Node {
     }
 
     fn accept_block(&self, block: Block) -> Result<Hash, NodeError> {
+        validate_future_timestamp(block.timestamp)?;
         let included_transactions = block
             .transactions
             .iter()
@@ -234,6 +267,43 @@ impl Node {
             work.remove(&id);
         }
         Ok(hash)
+    }
+
+    fn accept_branch(&self, blocks: Vec<Block>, expected_tip: Hash) -> Result<bool, NodeError> {
+        for block in &blocks {
+            validate_future_timestamp(block.timestamp)?;
+        }
+        let included_transactions = blocks
+            .iter()
+            .flat_map(|block| block.transactions.iter())
+            .map(Transaction::id)
+            .collect::<Result<Vec<_>, _>>()?;
+        let included_work = blocks
+            .iter()
+            .flat_map(|block| block.work.iter())
+            .map(|claim| claim.job_id)
+            .collect::<Vec<_>>();
+        let mut chain = self.lock_chain()?;
+        let Some(candidate) = chain.validate_candidate(blocks, self.inner.max_reorg_depth)? else {
+            return Ok(false);
+        };
+        if candidate.tip() != expected_tip {
+            return Err(NodeError::InvalidPeerChain(
+                "candidate tip does not match advertised tip".into(),
+            ));
+        }
+        self.lock_store()?.replace(candidate.blocks())?;
+        *chain = candidate;
+        let mut transactions = self.lock_transactions()?;
+        for id in included_transactions {
+            transactions.remove(&id);
+        }
+        drop(transactions);
+        let mut work = self.lock_work()?;
+        for id in included_work {
+            work.remove(&id);
+        }
+        Ok(true)
     }
 
     async fn broadcast_block(&self, block: &Block) {
@@ -279,19 +349,23 @@ impl Node {
             let Ok(remote) = response.json::<StatusResponse>().await else {
                 continue;
             };
-            loop {
-                let local_height = match self.height() {
-                    Ok(height) => height,
-                    Err(_) => return,
-                };
-                if local_height >= remote.height {
-                    break;
-                }
-                let next_height = local_height + 1;
+            let (local_height, local_chain_id, local_genesis) = match self.lock_chain() {
+                Ok(chain) => (chain.height(), chain.chain_id(), chain.genesis_hash()),
+                Err(_) => return,
+            };
+            if remote.chain_id != local_chain_id || remote.genesis_hash != local_genesis {
+                warn!(%peer, "peer has a different genesis");
+                continue;
+            }
+            if local_height >= remote.height {
+                continue;
+            }
+            let mut candidate = Vec::with_capacity(remote.height as usize);
+            for height in 1..=remote.height {
                 let Ok(response) = self
                     .inner
                     .client
-                    .get(format!("{peer}/v1/blocks/{next_height}"))
+                    .get(format!("{peer}/v1/blocks/{height}"))
                     .send()
                     .await
                 else {
@@ -300,10 +374,13 @@ impl Node {
                 let Ok(block) = response.json::<Block>().await else {
                     break;
                 };
-                if let Err(error) = self.accept_block(block) {
-                    warn!(%peer, %error, "failed to import peer block");
-                    break;
-                }
+                candidate.push(block);
+            }
+            if candidate.len() != remote.height as usize {
+                continue;
+            }
+            if let Err(error) = self.accept_branch(candidate, remote.tip) {
+                warn!(%peer, %error, "failed to import peer branch");
             }
         }
     }
@@ -371,7 +448,9 @@ async fn health() -> StatusCode {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StatusResponse {
     pub chain_id: Hash,
+    pub genesis_hash: Hash,
     pub height: u64,
+    pub finalized_height: u64,
     pub tip: Hash,
     pub total_supply: u64,
     pub pending_transactions: usize,
@@ -383,7 +462,9 @@ async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
     let chain = node.lock_chain()?;
     Ok(Json(StatusResponse {
         chain_id: chain.chain_id(),
+        genesis_hash: chain.genesis_hash(),
         height: chain.height(),
+        finalized_height: chain.height().saturating_sub(node.inner.max_reorg_depth),
         tip: chain.tip(),
         total_supply: chain.total_supply(),
         pending_transactions: node.lock_transactions()?.len(),
@@ -489,7 +570,7 @@ async fn mine(
             .as_secs(),
     );
     let transactions = node.lock_transactions()?.values().cloned().collect();
-    let work = node.lock_work()?.values().cloned().collect();
+    let work = node.lock_work()?.values().take(1).cloned().collect();
     let block = {
         let chain = node.lock_chain()?;
         Block::new(
@@ -572,6 +653,19 @@ fn normalize_peer(peer: &str) -> Result<String, NodeError> {
     Ok(peer.to_owned())
 }
 
+fn validate_future_timestamp(timestamp: u64) -> Result<(), NodeError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| NodeError::Internal(error.to_string()))?
+        .as_secs();
+    if timestamp > now.saturating_add(MAX_FUTURE_BLOCK_SECONDS) {
+        return Err(NodeError::InvalidPeerChain(
+            "block timestamp is more than two hours in the future".into(),
+        ));
+    }
+    Ok(())
+}
+
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
 #[derive(Debug, Serialize)]
@@ -637,6 +731,8 @@ pub enum NodeError {
     CorruptBlockLog(String),
     #[error("block is too large: {0} bytes")]
     BlockTooLarge(usize),
+    #[error("invalid peer chain: {0}")]
+    InvalidPeerChain(String),
     #[error("internal node error: {0}")]
     Internal(String),
 }
@@ -700,6 +796,7 @@ mod tests {
             minimum_job_bounty: 10,
             treasury_share_percent: 5,
             sync_interval_seconds: 10,
+            max_reorg_depth: 64,
         };
         let genesis = config.genesis().unwrap();
         assert_eq!(genesis.config.treasury_share_bps, 500);
@@ -742,6 +839,15 @@ mod tests {
         assert_eq!(restored.tip(), chain.tip());
         assert_eq!(restored.balance(address(9)), 5);
         assert_eq!(restored.balance(miner), 123);
+
+        let mut reopened = BlockStore::open(directory.path()).unwrap();
+        reopened.replace(&[]).unwrap();
+        let mut replaced = Chain::new(genesis(), MockVerifier).unwrap();
+        BlockStore::open(directory.path())
+            .unwrap()
+            .replay(&mut replaced)
+            .unwrap();
+        assert_eq!(replaced.height(), 0);
     }
 
     #[test]
@@ -761,6 +867,7 @@ mod tests {
             minimum_job_bounty: 1,
             treasury_share_percent: 101,
             sync_interval_seconds: 10,
+            max_reorg_depth: 64,
         };
         assert!(config.genesis().is_err());
     }

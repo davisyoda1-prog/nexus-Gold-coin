@@ -11,5 +11,6 @@
   "max_supply": 2100000000000000,
   "minimum_job_bounty": 1000000,
   "treasury_share_percent": 5,
-  "sync_interval_seconds": 10
+  "sync_interval_seconds": 10,
+  "max_reorg_depth": 64
 }
