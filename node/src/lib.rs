@@ -241,6 +241,12 @@ impl Node {
         Ok(self.lock_chain()?.height())
     }
 
+    fn validate_pending_transaction(&self, transaction: &Transaction) -> Result<Hash, NodeError> {
+        let id = transaction.id()?;
+        self.lock_chain()?.validate_transaction(transaction)?;
+        Ok(id)
+    }
+
     fn accept_block(&self, block: Block) -> Result<Hash, NodeError> {
         validate_future_timestamp(block.timestamp)?;
         let included_transactions = block
@@ -517,7 +523,7 @@ async fn submit_transaction(
     State(node): State<Node>,
     Json(transaction): Json<Transaction>,
 ) -> ApiResult<HashResponse> {
-    let id = transaction.id()?;
+    let id = node.validate_pending_transaction(&transaction)?;
     let mut transactions = node.lock_transactions()?;
     if transactions.len() >= MAX_MEMPOOL_ITEMS && !transactions.contains_key(&id) {
         return Err(ApiError::capacity("transaction mempool is full"));
@@ -848,6 +854,46 @@ mod tests {
             .replay(&mut replaced)
             .unwrap();
         assert_eq!(replaced.height(), 0);
+    }
+
+    #[test]
+    fn rejects_invalid_transactions_before_mempool_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = NodeConfig {
+            network_name: "node-test".into(),
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir: directory.path().into(),
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(address(1).0),
+            faucet_balance: 1_000,
+            block_reward: 100,
+            max_supply: 10_000,
+            minimum_job_bounty: 10,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 10,
+            max_reorg_depth: 64,
+        };
+        let node = Node::open(&config).unwrap();
+        let owner = SigningKey::from_bytes(&[1; 32]);
+        let valid = Transaction::signed_transfer(
+            &owner,
+            config.genesis().unwrap().config.chain_id,
+            address(2),
+            10,
+            1,
+            0,
+        )
+        .unwrap();
+        assert!(node.validate_pending_transaction(&valid).is_ok());
+
+        let wrong_chain =
+            Transaction::signed_transfer(&owner, Hash([0; 32]), address(2), 10, 1, 0).unwrap();
+        assert!(matches!(
+            node.validate_pending_transaction(&wrong_chain),
+            Err(NodeError::Chain(ChainError::InvalidChainId))
+        ));
     }
 
     #[test]

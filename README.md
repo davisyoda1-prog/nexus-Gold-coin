@@ -58,6 +58,9 @@ testnet node:
 - Transaction and useful-work proof mempools.
 - Peer registration, periodic peer catch-up, and accepted-block gossip.
 - JSON APIs for status, blocks, transactions, work claims, mining, and peers.
+- Consensus validation before transaction mempool admission, preventing invalid
+  signatures, wrong-chain payloads, bad nonces, and unfunded transactions from
+  consuming bounded mempool capacity.
 - A disclosed 5% treasury share of newly issued block rewards. Job bounties and
   transaction fees are paid entirely to miners.
 - An encrypted `nexus-wallet` CLI for addresses, balances, signed transfers,

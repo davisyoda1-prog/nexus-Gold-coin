@@ -412,6 +412,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         &self.blocks
     }
 
+    pub fn validate_transaction(&self, transaction: &Transaction) -> Result<(), ChainError> {
+        let mut next = self.state.clone();
+        apply_transaction(&self.genesis.config, &mut next, transaction)
+    }
+
     pub fn mine_block(
         &mut self,
         timestamp: u64,
@@ -835,6 +840,10 @@ mod tests {
         if let Transaction::PublishJob { signature, .. } = &mut publish {
             signature[0] ^= 1;
         }
+        assert!(matches!(
+            chain.validate_transaction(&publish),
+            Err(ChainError::InvalidSignature)
+        ));
         let fake_claim = WorkClaim {
             job_id: Hash([7; 32]),
             public_output: vec![],

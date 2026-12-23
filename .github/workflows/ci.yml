@@ -56,7 +56,7 @@ jobs:
           NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --locked --all-features --all-targets --workspace --exclude example --exclude nexus-sdk
           cargo check --locked --all-features --all-targets --examples --workspace --exclude example --exclude nexus-sdk
           NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true cargo check --locked --package nexus-sdk --all-targets --features legacy-nova,legacy-hypernova
-          cd prover-benches && cargo check --benches --workspace
+          cd prover-benches && cargo check --locked --benches --workspace
 
       - name: Run `cargo check` for riscv32im-unknown-none-elf target (examples)
         run: cargo check --locked --package example --target riscv32im-unknown-none-elf
