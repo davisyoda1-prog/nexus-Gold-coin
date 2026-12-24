@@ -4,7 +4,7 @@
   "public_url": "http://bootstrap-2:8080",
   "data_dir": "/data",
   "peers": ["http://bootstrap-1:8080", "http://bootstrap-3:8080"],
-  "treasury_address": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+  "treasury_address": "f831dae465b22f1bdb18c250c14465f795ad42f3959f4f3a8648e1b98979872b",
   "faucet_address": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
   "faucet_balance": 100000000000000,
   "block_reward": 5000000000,

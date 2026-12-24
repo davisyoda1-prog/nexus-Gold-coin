@@ -98,12 +98,12 @@ owner-only permissions on Unix and existing wallets are never overwritten.
 Change a wallet password atomically with `nexus-wallet change-password`; the
 old password must decrypt the wallet before a fresh salt and nonce are written.
 
-The example faucet and treasury keys are public test vectors. **Replace the
-treasury address with an Ed25519 public key you control before operating a
-network. Never use the example keys for anything of value.** Set `public_url` to
-the externally reachable URL of the node and add bootstrap URLs to `peers`.
-Every node joining the same network must use identical economic and genesis
-settings.
+The example faucet key is a public test vector and must never hold anything of
+value. The configured treasury address is the disclosed Nexus Gold owner wallet
+public key; its encrypted private key is not stored in this repository. Set
+`public_url` to the externally reachable URL of the node and add bootstrap URLs
+to `peers`. Every node joining the same network must use identical economic and
+genesis settings.
 
 Core endpoints:
 
