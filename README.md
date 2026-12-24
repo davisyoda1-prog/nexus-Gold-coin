@@ -95,6 +95,8 @@ Wallet private keys are encrypted with Argon2id-derived keys and
 XChaCha20-Poly1305. Wallet passwords are read from the terminal without echo and
 are never accepted as command-line arguments. The wallet file is created with
 owner-only permissions on Unix and existing wallets are never overwritten.
+Change a wallet password atomically with `nexus-wallet change-password`; the
+old password must decrypt the wallet before a fresh salt and nonce are written.
 
 The example faucet and treasury keys are public test vectors. **Replace the
 treasury address with an Ed25519 public key you control before operating a

@@ -22,6 +22,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Create,
+    ChangePassword,
     Address,
     Balance,
     Send {
@@ -89,6 +90,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Address: {}",
                 hex::encode(signing_key.verifying_key().to_bytes())
             );
+        }
+        Command::ChangePassword => {
+            let old_password =
+                Zeroizing::new(rpassword::prompt_password("Current wallet password: ")?);
+            let new_password = Zeroizing::new(rpassword::prompt_password("New wallet password: ")?);
+            let confirmation =
+                Zeroizing::new(rpassword::prompt_password("Confirm new wallet password: ")?);
+            if new_password.as_str() != confirmation.as_str() {
+                return Err("new passwords do not match".into());
+            }
+            EncryptedWallet::change_password(
+                &wallet_path,
+                old_password.as_str(),
+                new_password.as_str(),
+            )?;
+            println!("Wallet password changed: {}", wallet_path.display());
         }
         Command::Address => {
             let wallet = EncryptedWallet::load(wallet_path)?;

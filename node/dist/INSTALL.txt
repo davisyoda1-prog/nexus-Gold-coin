@@ -52,6 +52,10 @@ Show its address and testnet balance:
    nexus-wallet address
    nexus-wallet balance
 
+Change its password:
+
+   nexus-wallet change-password
+
 The wallet prompts for passwords interactively. Do not place passwords or
 private keys in shell commands, configuration files, screenshots, or chat.
 The mining command reads NEXUS_NODE_ADMIN_TOKEN from the environment.

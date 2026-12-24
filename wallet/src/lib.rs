@@ -1,6 +1,7 @@
 //! Encrypted local key storage and transaction helpers for Nexus Gold.
 
 use std::{
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
@@ -127,8 +128,36 @@ impl EncryptedWallet {
     pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), WalletError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
+        self.write_new(path)
+    }
+
+    pub fn change_password(
+        path: impl AsRef<Path>,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<(), WalletError> {
+        let path = path.as_ref();
+        let signing_key = Self::load(path)?.decrypt(old_password)?;
+        let replacement = Self::encrypt(&signing_key, new_password)?;
+        let temporary = temporary_path(path)?;
+        replacement.write_new(&temporary)?;
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_new(&self, path: &Path) -> Result<(), WalletError> {
         let bytes = serde_json::to_vec_pretty(self)?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -144,6 +173,17 @@ impl EncryptedWallet {
         }
         Ok(())
     }
+}
+
+fn temporary_path(path: &Path) -> Result<std::path::PathBuf, WalletError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| WalletError::InvalidFile("wallet path must contain a file name".into()))?;
+    let mut suffix = [0_u8; 8];
+    OsRng.fill_bytes(&mut suffix);
+    let mut temporary_name = OsString::from(name);
+    temporary_name.push(format!(".{}.tmp", hex::encode(suffix)));
+    Ok(path.with_file_name(temporary_name))
 }
 
 pub fn parse_nxg(value: &str) -> Result<nexus_chain::Amount, WalletError> {
@@ -282,6 +322,47 @@ mod tests {
             EncryptedWallet::encrypt(&SigningKey::from_bytes(&[8; 32]), "password").unwrap();
         wallet.save_new(&path).unwrap();
         assert!(wallet.save_new(&path).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn changes_password_atomically_without_changing_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wallet.json");
+        let signing_key = SigningKey::from_bytes(&[9; 32]);
+        EncryptedWallet::encrypt(&signing_key, "old password")
+            .unwrap()
+            .save_new(&path)
+            .unwrap();
+        let original = fs::read(&path).unwrap();
+
+        assert!(matches!(
+            EncryptedWallet::change_password(&path, "wrong password", "new password"),
+            Err(WalletError::InvalidPassword)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        EncryptedWallet::change_password(&path, "old password", "new password").unwrap();
+        let changed = EncryptedWallet::load(&path).unwrap();
+        assert!(matches!(
+            changed.decrypt("old password"),
+            Err(WalletError::InvalidPassword)
+        ));
+        assert_eq!(
+            changed.decrypt("new password").unwrap().to_bytes(),
+            signing_key.to_bytes()
+        );
+        assert_eq!(
+            changed.address().unwrap(),
+            nexus_chain::Address::from(&signing_key)
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
