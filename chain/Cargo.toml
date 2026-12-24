@@ -11,6 +11,7 @@ categories = { workspace = true }
 
 [dependencies]
 ed25519-dalek.workspace = true
+ml-dsa.workspace = true
 nexus-core = { path = "../core" }
 postcard.workspace = true
 serde.workspace = true

@@ -6,6 +6,12 @@ topology before placing nodes on separate VPS providers.
 
 ## Start
 
+Public testnet v2 resets genesis for mandatory Ed25519 plus ML-DSA-65
+authorization. Before starting, replace the PQC owner and faucet address
+placeholders in all three files under `nodes/` with addresses from newly
+generated, separately backed-up version 2 wallets. The placeholders
+intentionally make node startup fail closed.
+
 ```shell
 cd deploy/docker-compose
 cp .env.example .env

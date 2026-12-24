@@ -36,8 +36,8 @@ jobs:
           cache-all-crates: "true"
           cache-on-failure: "true"
 
-      - name: Build node
-        run: cargo build --locked --release --package nexus-node --package nexus-wallet --package nexus-faucet
+      - name: Build network services
+        run: cargo build --locked --release --package nexus-node --package nexus-wallet --package nexus-faucet --package nexus-explorer --package nexus-miner
 
       - name: Package node
         run: |
@@ -47,6 +47,8 @@ jobs:
             target/release/nexus-node \
             target/release/nexus-wallet \
             target/release/nexus-faucet \
+            target/release/nexus-explorer \
+            target/release/nexus-miner \
             dist
 
       - name: Attest archive

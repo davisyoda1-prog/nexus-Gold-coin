@@ -14,8 +14,7 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use nexus_chain::{Address, Hash, Transaction};
+use nexus_chain::{Address, Hash, HybridSigningKey, Transaction};
 use nexus_faucet::{ClaimRecord, FaucetLedger, FaucetPolicy, LedgerError, PolicyError};
 use nexus_wallet::EncryptedWallet;
 use serde::{Deserialize, Serialize};
@@ -102,7 +101,7 @@ impl FaucetConfig {
 }
 
 struct Runtime {
-    signing_key: SigningKey,
+    signing_key: HybridSigningKey,
     ledger: FaucetLedger,
 }
 
@@ -337,8 +336,6 @@ fn parse_address(value: &str) -> Result<Address, FaucetError> {
     let bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|_| FaucetError::Configuration("addresses must contain 32 bytes".into()))?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|_| FaucetError::Configuration("address is not a valid Ed25519 key".into()))?;
     Ok(Address(bytes))
 }
 

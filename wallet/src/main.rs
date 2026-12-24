@@ -13,7 +13,11 @@ struct Cli {
     wallet: String,
     #[arg(long, default_value = "http://127.0.0.1:8080", global = true)]
     node: String,
-    #[arg(long, default_value = "nexus-gold-public-testnet-v1", global = true)]
+    #[arg(
+        long,
+        default_value = "nexus-gold-public-testnet-v2-pqc",
+        global = true
+    )]
     network: String,
     #[command(subcommand)]
     command: Command,
@@ -86,10 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (wallet, signing_key) = EncryptedWallet::create(password.as_str())?;
             wallet.save_new(&wallet_path)?;
             println!("Wallet created: {}", wallet_path.display());
-            println!(
-                "Address: {}",
-                hex::encode(signing_key.verifying_key().to_bytes())
-            );
+            println!("Address: {}", hex::encode(signing_key.address().0));
         }
         Command::ChangePassword => {
             let old_password =
@@ -207,7 +208,7 @@ async fn verify_network(
 
 fn unlock(
     wallet: &EncryptedWallet,
-) -> Result<ed25519_dalek::SigningKey, Box<dyn std::error::Error>> {
+) -> Result<nexus_chain::HybridSigningKey, Box<dyn std::error::Error>> {
     let password = Zeroizing::new(rpassword::prompt_password("Wallet password: ")?);
     Ok(wallet.decrypt(password.as_str())?)
 }

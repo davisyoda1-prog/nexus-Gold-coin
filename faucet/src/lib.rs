@@ -249,10 +249,11 @@ pub enum LedgerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
-
     fn address(byte: u8) -> Address {
-        Address::from(&SigningKey::from_bytes(&[byte; 32]))
+        Address::from(&nexus_chain::HybridSigningKey::from_seeds(
+            [byte; 32],
+            [byte.wrapping_add(64); 32],
+        ))
     }
 
     fn policy() -> FaucetPolicy {

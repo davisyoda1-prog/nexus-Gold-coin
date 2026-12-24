@@ -6,8 +6,10 @@ IMPORTANT
 This is experimental public-testnet software. Testnet NXG is not represented
 as having monetary value. This bundle is not the official nexus.xyz network.
 
-The faucet and treasury addresses are disclosed public keys. Their encrypted
-private keys are not included. Keep the owner and faucet wallet files separate.
+Version 2 requires newly generated hybrid Ed25519 plus ML-DSA-65 wallets and a
+testnet reset. The bundled owner and faucet address placeholders must be
+replaced before the node can start. Keep owner, faucet, and miner wallets
+separate. Version 1 wallet files cannot authorize version 2 transactions.
 
 INSTALL
 -------
@@ -37,8 +39,12 @@ FILES AND DATA
 Executable:  ~/.local/bin/nexus-node
 Wallet:      ~/.local/bin/nexus-wallet
 Faucet:      ~/.local/bin/nexus-faucet
+Explorer:    ~/.local/bin/nexus-explorer
+Miner:       ~/.local/bin/nexus-miner
 Config:      ~/nexus-gold/nexus-node.json
 Faucet config: ~/nexus-gold/nexus-faucet.json
+Explorer config: ~/nexus-gold/nexus-explorer.json
+Miner config: ~/nexus-gold/nexus-miner.json
 Chain data:  ~/nexus-gold/data
 Admin token: ~/nexus-gold/admin-token
 
@@ -61,6 +67,11 @@ The wallet prompts for passwords interactively. Do not place passwords or
 private keys in shell commands, configuration files, screenshots, or chat.
 The mining command reads NEXUS_NODE_ADMIN_TOKEN from the environment.
 
+Every version 2 spend requires both an Ed25519 signature and an ML-DSA-65
+signature. The address commits to both public keys. This is a defensive
+post-quantum design, not a claim that the implementation has completed an
+independent cryptographic audit.
+
 FAUCET
 ------
 The faucet uses the separate encrypted faucet wallet and prompts for its
@@ -70,3 +81,20 @@ password at startup:
 
 It enforces client and address cooldowns, daily distribution caps, and a
 protected reserve. Never configure it with the owner treasury wallet.
+
+EXPLORER AND MINER
+------------------
+Start the restricted same-origin explorer gateway:
+
+   nexus-explorer --config "$HOME/nexus-gold/nexus-explorer.json"
+
+It serves the local website at http://127.0.0.1:8081 and exposes no node
+administrative credentials.
+
+Create a separate miner wallet, update nexus-miner.json to reference it, then:
+
+   export NEXUS_NODE_ADMIN_TOKEN="$(cat "$HOME/nexus-gold/admin-token")"
+   nexus-miner --config "$HOME/nexus-gold/nexus-miner.json"
+
+Optional private witness bytes belong in miner-inputs/<job-id>.bin and remain
+local. The miner verifies each generated proof before submitting it.

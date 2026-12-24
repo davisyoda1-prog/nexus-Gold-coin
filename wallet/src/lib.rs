@@ -12,14 +12,14 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use ed25519_dalek::SigningKey;
+use nexus_chain::{Address, HybridSigningKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-const WALLET_VERSION: u8 = 1;
-const KEY_DOMAIN: &[u8] = b"nexus-gold-wallet:v1";
+const WALLET_VERSION: u8 = 2;
+const KEY_DOMAIN: &[u8] = b"nexus-gold-wallet:v2";
 const SALT_LENGTH: usize = 16;
 const NONCE_LENGTH: usize = 24;
 const KEY_LENGTH: usize = 32;
@@ -30,24 +30,31 @@ const ARGON_PARALLELISM: u32 = 1;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EncryptedWallet {
     version: u8,
-    public_key: String,
+    ed25519_public_key: String,
+    ml_dsa_65_public_key: String,
     salt: String,
     nonce: String,
     ciphertext: String,
 }
 
 impl EncryptedWallet {
-    pub fn create(password: &str) -> Result<(Self, SigningKey), WalletError> {
-        let signing_key = SigningKey::generate(&mut OsRng);
+    pub fn create(password: &str) -> Result<(Self, HybridSigningKey), WalletError> {
+        let mut ed25519_seed = [0_u8; 32];
+        let mut ml_dsa_65_seed = [0_u8; 32];
+        OsRng.fill_bytes(&mut ed25519_seed);
+        OsRng.fill_bytes(&mut ml_dsa_65_seed);
+        let signing_key = HybridSigningKey::from_seeds(ed25519_seed, ml_dsa_65_seed);
+        ed25519_seed.zeroize();
+        ml_dsa_65_seed.zeroize();
         let wallet = Self::encrypt(&signing_key, password)?;
         Ok((wallet, signing_key))
     }
 
-    pub fn encrypt(signing_key: &SigningKey, password: &str) -> Result<Self, WalletError> {
+    pub fn encrypt(signing_key: &HybridSigningKey, password: &str) -> Result<Self, WalletError> {
         if password.is_empty() {
             return Err(WalletError::EmptyPassword);
         }
-        let public_key = signing_key.verifying_key().to_bytes();
+        let public_key = signing_key.public_key();
         let mut salt = [0_u8; SALT_LENGTH];
         let mut nonce = [0_u8; NONCE_LENGTH];
         OsRng.fill_bytes(&mut salt);
@@ -55,12 +62,15 @@ impl EncryptedWallet {
         let key = derive_key(password, &salt)?;
         let cipher =
             XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| WalletError::Encryption)?;
-        let aad = associated_data(&public_key);
+        let aad = associated_data(&public_key.ed25519, &public_key.ml_dsa_65);
+        let mut secret = Zeroizing::new(Vec::with_capacity(64));
+        secret.extend_from_slice(&signing_key.ed25519_seed());
+        secret.extend_from_slice(&signing_key.ml_dsa_65_seed());
         let ciphertext = cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
                 Payload {
-                    msg: &signing_key.to_bytes(),
+                    msg: secret.as_slice(),
                     aad: &aad,
                 },
             )
@@ -68,18 +78,23 @@ impl EncryptedWallet {
 
         Ok(Self {
             version: WALLET_VERSION,
-            public_key: hex::encode(public_key),
+            ed25519_public_key: hex::encode(public_key.ed25519),
+            ml_dsa_65_public_key: hex::encode(public_key.ml_dsa_65),
             salt: hex::encode(salt),
             nonce: hex::encode(nonce),
             ciphertext: hex::encode(ciphertext),
         })
     }
 
-    pub fn decrypt(&self, password: &str) -> Result<SigningKey, WalletError> {
+    pub fn decrypt(&self, password: &str) -> Result<HybridSigningKey, WalletError> {
         if self.version != WALLET_VERSION {
             return Err(WalletError::UnsupportedVersion(self.version));
         }
-        let public_key = decode_array::<32>("public key", &self.public_key)?;
+        let ed25519_public_key =
+            decode_array::<32>("Ed25519 public key", &self.ed25519_public_key)?;
+        let ml_dsa_65_public_key = hex::decode(&self.ml_dsa_65_public_key).map_err(|error| {
+            WalletError::InvalidFile(format!("invalid ML-DSA-65 public key: {error}"))
+        })?;
         let salt = decode_array::<SALT_LENGTH>("salt", &self.salt)?;
         let nonce = decode_array::<NONCE_LENGTH>("nonce", &self.nonce)?;
         let ciphertext = hex::decode(&self.ciphertext)
@@ -87,7 +102,7 @@ impl EncryptedWallet {
         let key = derive_key(password, &salt)?;
         let cipher =
             XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| WalletError::Encryption)?;
-        let aad = associated_data(&public_key);
+        let aad = associated_data(&ed25519_public_key, &ml_dsa_65_public_key);
         let plaintext = Zeroizing::new(
             cipher
                 .decrypt(
@@ -99,26 +114,37 @@ impl EncryptedWallet {
                 )
                 .map_err(|_| WalletError::InvalidPassword)?,
         );
-        let secret = Zeroizing::new(
-            plaintext
-                .as_slice()
-                .try_into()
-                .map_err(|_| WalletError::InvalidFile("invalid secret-key length".into()))?,
-        );
-        let signing_key = SigningKey::from_bytes(&secret);
-        if signing_key.verifying_key().to_bytes() != public_key {
+        if plaintext.len() != 64 {
             return Err(WalletError::InvalidFile(
-                "public key does not match encrypted secret".into(),
+                "invalid hybrid secret-key length".into(),
+            ));
+        }
+        let ed25519_seed = plaintext[..32]
+            .try_into()
+            .map_err(|_| WalletError::InvalidFile("invalid Ed25519 seed length".into()))?;
+        let ml_dsa_65_seed = plaintext[32..]
+            .try_into()
+            .map_err(|_| WalletError::InvalidFile("invalid ML-DSA-65 seed length".into()))?;
+        let signing_key = HybridSigningKey::from_seeds(ed25519_seed, ml_dsa_65_seed);
+        let derived_public_key = signing_key.public_key();
+        if derived_public_key.ed25519 != ed25519_public_key
+            || derived_public_key.ml_dsa_65 != ml_dsa_65_public_key
+        {
+            return Err(WalletError::InvalidFile(
+                "public keys do not match encrypted hybrid secret".into(),
             ));
         }
         Ok(signing_key)
     }
 
-    pub fn address(&self) -> Result<nexus_chain::Address, WalletError> {
-        Ok(nexus_chain::Address(decode_array::<32>(
-            "public key",
-            &self.public_key,
-        )?))
+    pub fn address(&self) -> Result<Address, WalletError> {
+        let public_key = nexus_chain::HybridPublicKey {
+            ed25519: decode_array::<32>("Ed25519 public key", &self.ed25519_public_key)?,
+            ml_dsa_65: hex::decode(&self.ml_dsa_65_public_key).map_err(|error| {
+                WalletError::InvalidFile(format!("invalid ML-DSA-65 public key: {error}"))
+            })?,
+        };
+        Ok(public_key.address())
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, WalletError> {
@@ -245,9 +271,10 @@ fn derive_key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LENGTH]>
     Ok(key)
 }
 
-fn associated_data(public_key: &[u8; 32]) -> Vec<u8> {
+fn associated_data(ed25519_public_key: &[u8; 32], ml_dsa_65_public_key: &[u8]) -> Vec<u8> {
     let mut aad = KEY_DOMAIN.to_vec();
-    aad.extend_from_slice(public_key);
+    aad.extend_from_slice(ed25519_public_key);
+    aad.extend_from_slice(ml_dsa_65_public_key);
     aad
 }
 
@@ -293,11 +320,15 @@ mod tests {
 
     #[test]
     fn encrypts_and_decrypts_signing_keys() {
-        let signing_key = SigningKey::from_bytes(&[7; 32]);
+        let signing_key = HybridSigningKey::from_seeds([7; 32], [71; 32]);
         let wallet = EncryptedWallet::encrypt(&signing_key, "correct horse").unwrap();
         assert_eq!(
-            wallet.decrypt("correct horse").unwrap().to_bytes(),
-            signing_key.to_bytes()
+            wallet.decrypt("correct horse").unwrap().ed25519_seed(),
+            signing_key.ed25519_seed()
+        );
+        assert_eq!(
+            wallet.decrypt("correct horse").unwrap().ml_dsa_65_seed(),
+            signing_key.ml_dsa_65_seed()
         );
         assert!(matches!(
             wallet.decrypt("wrong"),
@@ -319,7 +350,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("wallet.json");
         let wallet =
-            EncryptedWallet::encrypt(&SigningKey::from_bytes(&[8; 32]), "password").unwrap();
+            EncryptedWallet::encrypt(&HybridSigningKey::from_seeds([8; 32], [72; 32]), "password")
+                .unwrap();
         wallet.save_new(&path).unwrap();
         assert!(wallet.save_new(&path).is_err());
         #[cfg(unix)]
@@ -336,7 +368,7 @@ mod tests {
     fn changes_password_atomically_without_changing_address() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("wallet.json");
-        let signing_key = SigningKey::from_bytes(&[9; 32]);
+        let signing_key = HybridSigningKey::from_seeds([9; 32], [73; 32]);
         EncryptedWallet::encrypt(&signing_key, "old password")
             .unwrap()
             .save_new(&path)
@@ -356,8 +388,8 @@ mod tests {
             Err(WalletError::InvalidPassword)
         ));
         assert_eq!(
-            changed.decrypt("new password").unwrap().to_bytes(),
-            signing_key.to_bytes()
+            changed.decrypt("new password").unwrap().ed25519_seed(),
+            signing_key.ed25519_seed()
         );
         assert_eq!(
             changed.address().unwrap(),

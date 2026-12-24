@@ -2,14 +2,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{
+    Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
+use ml_dsa::{
+    EncodedVerifyingKey, Keypair, MlDsa65, Signature as MlDsaSignature, Signer as MlDsaSigner,
+    SigningKey as MlDsaSigningKey, Verifier as MlDsaVerifier, VerifyingKey as MlDsaVerifyingKey,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const HASH_DOMAIN: &[u8] = b"nexus-l1:v1";
-const TRANSACTION_DOMAIN: &[u8] = b"nexus-l1:transaction:v1";
-const WORK_DOMAIN: &[u8] = b"nexus-l1:useful-work:v1";
+const HASH_DOMAIN: &[u8] = b"nexus-l1:v2";
+const ADDRESS_DOMAIN: &[u8] = b"nexus-l1:hybrid-address:v1";
+const TRANSACTION_DOMAIN: &[u8] = b"nexus-l1:transaction:v2";
+const WORK_DOMAIN: &[u8] = b"nexus-l1:useful-work:v2";
 
 pub const COIN_SYMBOL: &str = "NXG";
 pub const COIN_DECIMALS: u8 = 8;
@@ -32,13 +40,82 @@ impl Hash {
     }
 }
 
-/// An account address. The bytes are an Ed25519 verifying key.
+/// An account address derived from both Ed25519 and ML-DSA-65 public keys.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Address(pub [u8; 32]);
 
-impl From<&SigningKey> for Address {
-    fn from(value: &SigningKey) -> Self {
-        Self(value.verifying_key().to_bytes())
+/// Public keys required to authorize a hybrid-signed transaction.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HybridPublicKey {
+    pub ed25519: [u8; 32],
+    pub ml_dsa_65: Vec<u8>,
+}
+
+impl HybridPublicKey {
+    pub fn address(&self) -> Address {
+        let mut bytes =
+            Vec::with_capacity(ADDRESS_DOMAIN.len() + self.ed25519.len() + self.ml_dsa_65.len());
+        bytes.extend_from_slice(ADDRESS_DOMAIN);
+        bytes.extend_from_slice(&self.ed25519);
+        bytes.extend_from_slice(&self.ml_dsa_65);
+        Address(hash_bytes(&bytes).0)
+    }
+}
+
+/// Both signatures and public keys required to authorize a transaction.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HybridSignature {
+    pub public_key: HybridPublicKey,
+    pub ed25519: Vec<u8>,
+    pub ml_dsa_65: Vec<u8>,
+}
+
+/// In-memory hybrid signing key. Wallets persist only its encrypted seeds.
+#[derive(Clone)]
+pub struct HybridSigningKey {
+    ed25519: Ed25519SigningKey,
+    ml_dsa_65: MlDsaSigningKey<MlDsa65>,
+}
+
+impl HybridSigningKey {
+    pub fn from_seeds(ed25519: [u8; 32], ml_dsa_65: [u8; 32]) -> Self {
+        Self {
+            ed25519: Ed25519SigningKey::from_bytes(&ed25519),
+            ml_dsa_65: MlDsaSigningKey::from_seed(&ml_dsa_65.into()),
+        }
+    }
+
+    pub fn ed25519_seed(&self) -> [u8; 32] {
+        self.ed25519.to_bytes()
+    }
+
+    pub fn ml_dsa_65_seed(&self) -> [u8; 32] {
+        self.ml_dsa_65.to_seed().into()
+    }
+
+    pub fn public_key(&self) -> HybridPublicKey {
+        HybridPublicKey {
+            ed25519: self.ed25519.verifying_key().to_bytes(),
+            ml_dsa_65: self.ml_dsa_65.verifying_key().encode().to_vec(),
+        }
+    }
+
+    pub fn address(&self) -> Address {
+        self.public_key().address()
+    }
+
+    fn sign(&self, message: &[u8]) -> HybridSignature {
+        HybridSignature {
+            public_key: self.public_key(),
+            ed25519: self.ed25519.sign(message).to_bytes().to_vec(),
+            ml_dsa_65: self.ml_dsa_65.sign(message).encode().to_vec(),
+        }
+    }
+}
+
+impl From<&HybridSigningKey> for Address {
+    fn from(value: &HybridSigningKey) -> Self {
+        value.address()
     }
 }
 
@@ -105,17 +182,17 @@ pub struct PublishJob {
 pub enum Transaction {
     Transfer {
         payload: Transfer,
-        signature: Vec<u8>,
+        signature: HybridSignature,
     },
     PublishJob {
         payload: PublishJob,
-        signature: Vec<u8>,
+        signature: HybridSignature,
     },
 }
 
 impl Transaction {
     pub fn signed_transfer(
-        key: &SigningKey,
+        key: &HybridSigningKey,
         chain_id: Hash,
         recipient: Address,
         amount: Amount,
@@ -130,12 +207,12 @@ impl Transaction {
             amount,
             fee,
         };
-        let signature = key.sign(&signing_bytes(&payload)?).to_bytes().to_vec();
+        let signature = key.sign(&signing_bytes(&payload)?);
         Ok(Self::Transfer { payload, signature })
     }
 
     pub fn signed_job(
-        key: &SigningKey,
+        key: &HybridSigningKey,
         chain_id: Hash,
         job: Job,
         bounty: Amount,
@@ -150,7 +227,7 @@ impl Transaction {
             bounty,
             fee,
         };
-        let signature = key.sign(&signing_bytes(&payload)?).to_bytes().to_vec();
+        let signature = key.sign(&signing_bytes(&payload)?);
         Ok(Self::PublishJob { payload, signature })
     }
 
@@ -184,11 +261,25 @@ impl Transaction {
             Self::Transfer { payload, signature } => (signing_bytes(payload)?, signature),
             Self::PublishJob { payload, signature } => (signing_bytes(payload)?, signature),
         };
-        let key =
-            VerifyingKey::from_bytes(&self.sender().0).map_err(|_| ChainError::InvalidSignature)?;
-        let signature =
-            Signature::from_slice(signature).map_err(|_| ChainError::InvalidSignature)?;
-        key.verify_strict(&payload, &signature)
+        if signature.public_key.address() != self.sender() {
+            return Err(ChainError::InvalidSignature);
+        }
+        let ed25519_key = Ed25519VerifyingKey::from_bytes(&signature.public_key.ed25519)
+            .map_err(|_| ChainError::InvalidSignature)?;
+        let ed25519_signature = Ed25519Signature::from_slice(&signature.ed25519)
+            .map_err(|_| ChainError::InvalidSignature)?;
+        ed25519_key
+            .verify_strict(&payload, &ed25519_signature)
+            .map_err(|_| ChainError::InvalidSignature)?;
+
+        let encoded_key =
+            EncodedVerifyingKey::<MlDsa65>::try_from(signature.public_key.ml_dsa_65.as_slice())
+                .map_err(|_| ChainError::InvalidSignature)?;
+        let ml_dsa_key = MlDsaVerifyingKey::<MlDsa65>::decode(&encoded_key);
+        let ml_dsa_signature = MlDsaSignature::<MlDsa65>::try_from(signature.ml_dsa_65.as_slice())
+            .map_err(|_| ChainError::InvalidSignature)?;
+        ml_dsa_key
+            .verify(&payload, &ml_dsa_signature)
             .map_err(|_| ChainError::InvalidSignature)
     }
 }
@@ -316,8 +407,17 @@ impl Block {
 
 #[derive(Clone, Debug)]
 struct PendingJob {
+    owner: Address,
     job: Job,
     bounty: Amount,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PendingJobInfo {
+    pub id: Hash,
+    pub owner: Address,
+    pub job: Job,
+    pub bounty: Amount,
 }
 
 #[derive(Clone, Debug)]
@@ -406,6 +506,19 @@ impl<V: UsefulWorkVerifier> Chain<V> {
 
     pub fn pending_job(&self, id: Hash) -> Option<&Job> {
         self.state.pending_jobs.get(&id).map(|pending| &pending.job)
+    }
+
+    pub fn pending_jobs(&self) -> Vec<PendingJobInfo> {
+        self.state
+            .pending_jobs
+            .iter()
+            .map(|(id, pending)| PendingJobInfo {
+                id: *id,
+                owner: pending.owner,
+                job: pending.job.clone(),
+                bounty: pending.bounty,
+            })
+            .collect()
     }
 
     pub fn blocks(&self) -> &[Block] {
@@ -616,6 +729,7 @@ fn apply_transaction(
             state.pending_jobs.insert(
                 job_id,
                 PendingJob {
+                    owner: payload.sender,
                     job: payload.job.clone(),
                     bounty: payload.bounty,
                 },
@@ -742,8 +856,8 @@ mod tests {
         }
     }
 
-    fn key(byte: u8) -> SigningKey {
-        SigningKey::from_bytes(&[byte; 32])
+    fn key(byte: u8) -> HybridSigningKey {
+        HybridSigningKey::from_seeds([byte; 32], [byte.wrapping_add(64); 32])
     }
 
     fn genesis(owner: Address) -> Genesis {
@@ -787,7 +901,7 @@ mod tests {
 
     fn mine_job(
         chain: &mut Chain<MockVerifier>,
-        owner: &SigningKey,
+        owner: &HybridSigningKey,
         miner: Address,
         timestamp: u64,
     ) {
@@ -838,7 +952,17 @@ mod tests {
         let mut publish =
             Transaction::signed_job(&owner, chain.chain_id(), job(), 10, 0, 0).unwrap();
         if let Transaction::PublishJob { signature, .. } = &mut publish {
-            signature[0] ^= 1;
+            signature.ed25519[0] ^= 1;
+        }
+        assert!(matches!(
+            chain.validate_transaction(&publish),
+            Err(ChainError::InvalidSignature)
+        ));
+
+        let mut publish =
+            Transaction::signed_job(&owner, chain.chain_id(), job(), 10, 0, 0).unwrap();
+        if let Transaction::PublishJob { signature, .. } = &mut publish {
+            signature.ml_dsa_65[0] ^= 1;
         }
         assert!(matches!(
             chain.validate_transaction(&publish),

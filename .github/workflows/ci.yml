@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        crate: [nexus-chain, nexus-common, nexus-faucet, nexus-node, nexus-wallet, nexus-vm, nexus-vm-prover, nexus-vm-prover2, testing-framework, nexus-precompiles]
+        crate: [nexus-chain, nexus-common, nexus-explorer, nexus-faucet, nexus-miner, nexus-node, nexus-wallet, nexus-vm, nexus-vm-prover, nexus-vm-prover2, testing-framework, nexus-precompiles]
     steps:
       - uses: actions/checkout@v6
 

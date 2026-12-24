@@ -68,6 +68,19 @@ testnet node:
 - A separate `nexus-faucet` service with interactive encrypted-wallet unlock,
   durable claim records, client and address cooldowns, daily caps, and a
   protected balance reserve.
+- A restricted `nexus-explorer` gateway and responsive public website that
+  exposes compact chain summaries without exposing administrative credentials.
+- An automated `nexus-miner` that discovers bounty-backed jobs, keeps private
+  witnesses local, generates proofs, verifies them locally and through the
+  consensus verifier, and only then requests block assembly.
+
+Public testnet v2 uses mandatory hybrid transaction authorization. An address
+is a domain-separated SHA-256 commitment to an Ed25519 public key and an
+ML-DSA-65 public key. Every transaction must carry valid signatures from both
+keys. ML-DSA-65 implements the final NIST FIPS 204 standard and is intended as a
+defense against future cryptographically relevant quantum computers; this does
+not replace independent cryptographic review or make an unqualified claim of
+quantum-proof security.
 
 NXG uses eight decimal places. The example testnet has a maximum supply of
 21,000,000 NXG, a 50 NXG block reward, and a 5% treasury share. These parameters
@@ -100,6 +113,9 @@ are never accepted as command-line arguments. The wallet file is created with
 owner-only permissions on Unix and existing wallets are never overwritten.
 Change a wallet password atomically with `nexus-wallet change-password`; the
 old password must decrypt the wallet before a fresh salt and nonce are written.
+Version 1 Ed25519-only wallet files are deliberately incompatible with version
+2. Generate new owner, faucet, and miner wallets and reset testnet state. Never
+copy a version 1 address into a version 2 genesis configuration.
 
 The configured faucet and treasury addresses are disclosed public keys whose
 encrypted private keys are not stored in this repository. The owner wallet is
@@ -117,6 +133,9 @@ Core endpoints:
 | `GET` | `/v1/status` | Chain identity, height, finalized height, tip, supply, peers, and mempool sizes |
 | `GET` | `/v1/accounts/{address}` | Retrieve a balance and next nonce |
 | `GET` | `/v1/blocks/{height}` | Retrieve a block |
+| `GET` | `/v1/explorer/blocks/{height}` | Retrieve a compact proof-safe block summary |
+| `GET` | `/v1/jobs` | List open useful-work job summaries |
+| `GET` | `/v1/jobs/{id}` | Retrieve one open job for proving |
 | `POST` | `/v1/blocks` | Validate, persist, and gossip a block |
 | `POST` | `/v1/transactions` | Submit a signed transfer or job |
 | `POST` | `/v1/work` | Submit a useful-work proof claim |
@@ -155,6 +174,30 @@ Keep the faucet behind a TLS reverse proxy before making it publicly reachable.
 Only proxy IPs listed in `trusted_proxy_ips` may supply `X-Forwarded-For`; the
 proxy must overwrite that header rather than append untrusted client input.
 The owner treasury wallet must never be configured as the faucet wallet.
+
+Start the restricted explorer gateway after the node and faucet:
+
+```shell
+nexus-explorer --config "$HOME/nexus-gold/nexus-explorer.json"
+```
+
+Open `http://127.0.0.1:8081`. For public operation, terminate TLS at a hardened
+reverse proxy. The explorer uses compact node responses, enforces response
+limits, applies a restrictive Content Security Policy, and never receives the
+node administrative token.
+
+Create a separate hybrid miner wallet and start useful-work automation:
+
+```shell
+export NEXUS_NODE_ADMIN_TOKEN="$(cat "$HOME/nexus-gold/admin-token")"
+nexus-miner --config "$HOME/nexus-gold/nexus-miner.json"
+```
+
+If a job needs a private witness, place its already encoded bytes at
+`~/nexus-gold/miner-inputs/<job-id>.bin`. Witnesses remain local. The miner
+checks configured size bounds, verifies the generated proof locally, invokes
+the chain verifier again, submits the work claim, and then makes an
+authenticated mining request.
 
 The approved public-testnet fork-choice and finality rules are specified in
 [docs/consensus.md](docs/consensus.md). The design requires exactly one verified

@@ -1,16 +1,32 @@
 # Nexus Gold Public Testnet Consensus
 
-This document defines the first public-testnet fork-choice and finality rules.
+This document defines the version 2 public-testnet fork-choice and finality rules.
 They are intentionally conservative until Nexus proofs expose a consensus-safe
 measure of verified execution cost.
 
 ## Chain identity
 
-- The chain ID is `SHA-256("nexus-l1:v1" || network_name)`.
+- The chain ID is `SHA-256("nexus-l1:v2" || network_name)`.
 - The genesis hash commits to the complete serialized genesis configuration,
   including economics, treasury address, and initial allocations.
 - Peers must have both the same chain ID and genesis hash before synchronizing.
 - Signed transfers and job publications include the chain ID.
+- Version 2 resets genesis and does not accept version 1 transactions, wallets,
+  blocks, or persisted chain state.
+
+## Hybrid transaction authorization
+
+- An address is
+  `SHA-256("nexus-l1:hybrid-address:v1" || ed25519_public_key || ml_dsa_65_public_key)`.
+- Every transfer and job publication carries both public keys, one Ed25519
+  signature, and one ML-DSA-65 signature.
+- Both signatures must verify over the same domain-separated serialized
+  payload, and the public keys must derive the payload sender address.
+- A failure in either algorithm rejects the complete transaction. There is no
+  legacy-signature fallback or optional post-quantum flag.
+- ML-DSA-65 follows NIST FIPS 204. Hybrid authorization is defense in depth
+  during the transition to post-quantum cryptography and remains subject to
+  independent implementation and protocol review.
 
 ## Valid blocks
 

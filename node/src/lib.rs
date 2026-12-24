@@ -22,8 +22,8 @@ use axum::{
     Json, Router,
 };
 use nexus_chain::{
-    Address, Block, Chain, ChainConfig, ChainError, Genesis, Hash, NexusProofVerifier, Transaction,
-    UsefulWorkVerifier, WorkClaim,
+    Address, Block, Chain, ChainConfig, ChainError, Genesis, Hash, NexusProofVerifier,
+    PendingJobInfo, Transaction, UsefulWorkVerifier, WorkClaim,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -315,6 +315,9 @@ impl Node {
             .route("/v1/status", get(status))
             .route("/v1/accounts/{address}", get(account))
             .route("/v1/blocks/{height}", get(block_at))
+            .route("/v1/explorer/blocks/{height}", get(block_summary))
+            .route("/v1/jobs", get(pending_jobs))
+            .route("/v1/jobs/{id}", get(pending_job))
             .route(
                 "/v1/blocks",
                 post(submit_block).layer(DefaultBodyLimit::max(MAX_BLOCK_BYTES)),
@@ -760,6 +763,175 @@ async fn block_at(State(node): State<Node>, AxumPath(height): AxumPath<u64>) -> 
     Ok(Json(block))
 }
 
+#[derive(Debug, Serialize)]
+pub struct TransactionSummary {
+    pub id: Hash,
+    pub kind: &'static str,
+    pub sender: String,
+    pub nonce: u64,
+    pub recipient: Option<String>,
+    pub amount: Option<u64>,
+    pub bounty: Option<u64>,
+    pub fee: u64,
+    pub program_hash: Option<Hash>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkSummary {
+    pub job_id: Hash,
+    pub public_output_bytes: usize,
+    pub proof_bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BlockSummary {
+    pub hash: Hash,
+    pub height: u64,
+    pub parent: Hash,
+    pub timestamp: u64,
+    pub miner: String,
+    pub transaction_count: usize,
+    pub work_count: usize,
+    pub transactions: Vec<TransactionSummary>,
+    pub work: Vec<WorkSummary>,
+}
+
+async fn block_summary(
+    State(node): State<Node>,
+    AxumPath(height): AxumPath<u64>,
+) -> ApiResult<BlockSummary> {
+    if height == 0 {
+        return Err(ApiError::not_found(
+            "genesis is represented by configuration",
+        ));
+    }
+    let chain = node.lock_chain()?;
+    let block = chain
+        .blocks()
+        .get((height - 1) as usize)
+        .ok_or_else(|| ApiError::not_found("block not found"))?;
+    let transactions = block
+        .transactions
+        .iter()
+        .map(|transaction| {
+            let id = transaction.id()?;
+            Ok(match transaction {
+                Transaction::Transfer { payload, .. } => TransactionSummary {
+                    id,
+                    kind: "transfer",
+                    sender: hex::encode(payload.sender.0),
+                    nonce: payload.nonce,
+                    recipient: Some(hex::encode(payload.recipient.0)),
+                    amount: Some(payload.amount),
+                    bounty: None,
+                    fee: payload.fee,
+                    program_hash: None,
+                },
+                Transaction::PublishJob { payload, .. } => TransactionSummary {
+                    id,
+                    kind: "publish_job",
+                    sender: hex::encode(payload.sender.0),
+                    nonce: payload.nonce,
+                    recipient: None,
+                    amount: None,
+                    bounty: Some(payload.bounty),
+                    fee: payload.fee,
+                    program_hash: Some(payload.job.program_hash()),
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, ChainError>>()?;
+    Ok(Json(BlockSummary {
+        hash: block.hash()?,
+        height: block.height,
+        parent: block.parent,
+        timestamp: block.timestamp,
+        miner: hex::encode(block.miner.0),
+        transaction_count: block.transactions.len(),
+        work_count: block.work.len(),
+        transactions,
+        work: block
+            .work
+            .iter()
+            .map(|claim| WorkSummary {
+                job_id: claim.job_id,
+                public_output_bytes: claim.public_output.len(),
+                proof_bytes: claim.proof.len(),
+            })
+            .collect(),
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct JobSummary {
+    pub id: Hash,
+    pub owner: String,
+    pub bounty: u64,
+    pub program_hash: Hash,
+    pub program_bytes: usize,
+    pub public_input_bytes: usize,
+    pub exit_code: u32,
+}
+
+async fn pending_jobs(State(node): State<Node>) -> ApiResult<Vec<JobSummary>> {
+    let jobs = available_jobs(&node)?;
+    Ok(Json(
+        jobs.into_iter()
+            .map(|pending| JobSummary {
+                id: pending.id,
+                owner: hex::encode(pending.owner.0),
+                bounty: pending.bounty,
+                program_hash: pending.job.program_hash(),
+                program_bytes: pending.job.program.len(),
+                public_input_bytes: pending.job.public_input.len(),
+                exit_code: pending.job.exit_code,
+            })
+            .collect(),
+    ))
+}
+
+async fn pending_job(
+    State(node): State<Node>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<PendingJobInfo> {
+    let id = parse_hash(&id)?;
+    available_jobs(&node)?
+        .into_iter()
+        .find(|pending| pending.id == id)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("job not found"))
+}
+
+fn available_jobs(node: &Node) -> Result<Vec<PendingJobInfo>, NodeError> {
+    let mut jobs = node.lock_chain()?.pending_jobs();
+    let transactions = node.lock_transactions()?;
+    for transaction in transactions.values() {
+        let Transaction::PublishJob { payload, .. } = transaction else {
+            continue;
+        };
+        let id = transaction.id()?;
+        if jobs.iter().any(|pending| pending.id == id) {
+            continue;
+        }
+        jobs.push(PendingJobInfo {
+            id,
+            owner: payload.sender,
+            job: payload.job.clone(),
+            bounty: payload.bounty,
+        });
+    }
+    Ok(jobs)
+}
+
+fn parse_hash(value: &str) -> Result<Hash, ApiError> {
+    let bytes = hex::decode(value.strip_prefix("0x").unwrap_or(value))
+        .map_err(|error| ApiError::bad_request(format!("invalid hash: {error}")))?;
+    let bytes = bytes
+        .try_into()
+        .map_err(|_| ApiError::bad_request("hashes must contain 32 bytes"))?;
+    Ok(Hash(bytes))
+}
+
 async fn submit_transaction(
     State(node): State<Node>,
     ConnectInfo(client): ConnectInfo<SocketAddr>,
@@ -1175,7 +1347,7 @@ pub enum NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use nexus_chain::HybridSigningKey;
 
     #[derive(Debug, Error)]
     #[error("mock verifier error")]
@@ -1198,7 +1370,11 @@ mod tests {
     }
 
     fn address(byte: u8) -> Address {
-        Address::from(&SigningKey::from_bytes(&[byte; 32]))
+        Address::from(&key(byte))
+    }
+
+    fn key(byte: u8) -> HybridSigningKey {
+        HybridSigningKey::from_seeds([byte; 32], [byte.wrapping_add(64); 32])
     }
 
     fn genesis() -> Genesis {
@@ -1246,7 +1422,7 @@ mod tests {
     #[test]
     fn accepted_blocks_replay_from_durable_log() {
         let directory = tempfile::tempdir().unwrap();
-        let owner = SigningKey::from_bytes(&[1; 32]);
+        let owner = key(1);
         let miner = address(2);
         let job = nexus_chain::Job {
             program: b"mock-program".to_vec(),
@@ -1313,7 +1489,7 @@ mod tests {
             rpc_timeout_seconds: 30,
         };
         let node = Node::open(&config).unwrap();
-        let owner = SigningKey::from_bytes(&[1; 32]);
+        let owner = key(1);
         let valid = Transaction::signed_transfer(
             &owner,
             config.genesis().unwrap().config.chain_id,
@@ -1353,6 +1529,29 @@ mod tests {
             conflicting.id().unwrap(),
             &conflicting
         ));
+
+        let job = nexus_chain::Job {
+            program: b"program".to_vec(),
+            public_input: vec![],
+            exit_code: 0,
+        };
+        let publication = Transaction::signed_job(
+            &owner,
+            config.genesis().unwrap().config.chain_id,
+            job.clone(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        let job_id = publication.id().unwrap();
+        node.lock_transactions()
+            .unwrap()
+            .insert(job_id, publication);
+        let available = available_jobs(&node).unwrap();
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].id, job_id);
+        assert_eq!(available[0].job, job);
     }
 
     #[test]
