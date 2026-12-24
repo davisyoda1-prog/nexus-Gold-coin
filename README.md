@@ -79,6 +79,7 @@ tar -xzf nexus-gold-testnet-linux-x86_64.tar.gz -C ~/nexus-gold-installer
 cd ~/nexus-gold-installer/nexus-gold-x86_64
 ./install.sh
 source ~/.bashrc
+export NEXUS_NODE_ADMIN_TOKEN="$(cat "$HOME/nexus-gold/admin-token")"
 nexus-node --config "$HOME/nexus-gold/nexus-node.json"
 ```
 
@@ -107,6 +108,7 @@ Core endpoints:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Liveness probe |
+| `GET` | `/metrics` | Prometheus-compatible operational counters |
 | `GET` | `/v1/status` | Chain identity, height, finalized height, tip, supply, peers, and mempool sizes |
 | `GET` | `/v1/accounts/{address}` | Retrieve a balance and next nonce |
 | `GET` | `/v1/blocks/{height}` | Retrieve a block |
@@ -114,8 +116,19 @@ Core endpoints:
 | `POST` | `/v1/transactions` | Submit a signed transfer or job |
 | `POST` | `/v1/work` | Submit a useful-work proof claim |
 | `GET` | `/v1/mempool` | Retrieve transactions and work for mining |
-| `POST` | `/v1/mine` | Assemble and verify a block from local mempools |
-| `GET/POST` | `/v1/peers` | List or register peer URLs |
+| `POST` | `/v1/mine` | Authenticated assembly and verification of a block |
+| `GET/POST` | `/v1/peers` | List peers or authenticate to register a public-safe peer URL |
+
+Mining and dynamic peer registration use a bearer token loaded from the
+environment variable named by `admin_token_env`; the example uses
+`NEXUS_NODE_ADMIN_TOKEN`. The node stores only a SHA-256 digest of the token in
+memory. Public write routes have per-client rate limits, endpoint-specific body
+limits, request timeouts, and a global concurrency bound. Outbound peer requests
+also have connect and total timeouts.
+
+A provider-neutral, non-root three-node deployment with persistent volumes,
+health checks, resource limits, metrics, and backup instructions is available
+in [deploy/docker-compose](deploy/docker-compose/README.md).
 
 The approved public-testnet fork-choice and finality rules are specified in
 [docs/consensus.md](docs/consensus.md). The design requires exactly one verified
@@ -123,10 +136,11 @@ useful-work proof per block, follows the longest valid branch, and locally
 finalizes blocks after 64 descendants.
 
 This is suitable for an alpha public testnet, not a value-bearing mainnet. The
-current node still accepts only blocks extending its exact tip; implementation
-of the specified fork-choice rules is the next milestone. Mainnet additionally
-requires rate limiting, TLS, independent security and economic audits,
-operational monitoring, and applicable legal and tax review.
+current node implements bounded longest-valid-chain reorganization, but the
+64-block checkpoint is local deterministic finality rather than Byzantine
+finality. Mainnet additionally requires TLS termination, independent security
+and economic audits, distributed monitoring, and applicable legal and tax
+review.
 
 ### The Nexus Ethos: Assurance through Open Science
 

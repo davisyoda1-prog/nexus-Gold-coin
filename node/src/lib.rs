@@ -2,17 +2,22 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    extract::{Path as AxumPath, State},
-    http::StatusCode,
+    extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path as AxumPath, State},
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -21,15 +26,24 @@ use nexus_chain::{
     UsefulWorkVerifier, WorkClaim,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::{net::TcpListener, task, time};
+use tower::{limit::ConcurrencyLimitLayer, ServiceBuilder};
+use tower_http::timeout::TimeoutLayer;
 use tracing::{info, warn};
 
 const BLOCK_LOG_FILE: &str = "blocks.postcard";
 const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TRANSACTION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ADMIN_BYTES: usize = 4 * 1024;
 const MAX_MEMPOOL_ITEMS: usize = 10_000;
 const MAX_PEERS: usize = 256;
+const MAX_RATE_CLIENTS: usize = 10_000;
 const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
+const MIN_ADMIN_TOKEN_LENGTH: usize = 32;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NodeConfig {
@@ -49,6 +63,14 @@ pub struct NodeConfig {
     pub sync_interval_seconds: u64,
     #[serde(default = "default_max_reorg_depth")]
     pub max_reorg_depth: u64,
+    #[serde(default)]
+    pub admin_token_env: Option<String>,
+    #[serde(default = "default_rpc_rate_limit")]
+    pub rpc_rate_limit_per_minute: u32,
+    #[serde(default = "default_rpc_concurrency")]
+    pub rpc_max_concurrent_requests: usize,
+    #[serde(default = "default_rpc_timeout")]
+    pub rpc_timeout_seconds: u64,
 }
 
 fn default_sync_interval() -> u64 {
@@ -57,6 +79,18 @@ fn default_sync_interval() -> u64 {
 
 fn default_max_reorg_depth() -> u64 {
     64
+}
+
+fn default_rpc_rate_limit() -> u32 {
+    120
+}
+
+fn default_rpc_concurrency() -> usize {
+    64
+}
+
+fn default_rpc_timeout() -> u64 {
+    30
 }
 
 impl NodeConfig {
@@ -181,6 +215,22 @@ impl BlockStore {
     }
 }
 
+#[derive(Default)]
+struct Metrics {
+    accepted_blocks: AtomicU64,
+    accepted_transactions: AtomicU64,
+    rejected_transactions: AtomicU64,
+    accepted_work: AtomicU64,
+    rejected_work: AtomicU64,
+    authentication_failures: AtomicU64,
+    rate_limited_requests: AtomicU64,
+}
+
+struct RateWindow {
+    started: Instant,
+    requests: u32,
+}
+
 struct NodeInner {
     chain: Mutex<Chain<NexusProofVerifier>>,
     store: Mutex<BlockStore>,
@@ -190,6 +240,12 @@ struct NodeInner {
     client: reqwest::Client,
     public_url: String,
     max_reorg_depth: u64,
+    admin_token_hash: Option<[u8; 32]>,
+    rpc_rate_limit_per_minute: u32,
+    rpc_timeout: Duration,
+    rpc_max_concurrent_requests: usize,
+    rate_windows: Mutex<BTreeMap<IpAddr, RateWindow>>,
+    metrics: Metrics,
 }
 
 #[derive(Clone)]
@@ -199,6 +255,26 @@ pub struct Node {
 
 impl Node {
     pub fn open(config: &NodeConfig) -> Result<Self, NodeError> {
+        if config.rpc_rate_limit_per_minute == 0 {
+            return Err(NodeError::Configuration(
+                "rpc_rate_limit_per_minute must be positive".into(),
+            ));
+        }
+        if config.rpc_max_concurrent_requests == 0 {
+            return Err(NodeError::Configuration(
+                "rpc_max_concurrent_requests must be positive".into(),
+            ));
+        }
+        if config.rpc_timeout_seconds == 0 {
+            return Err(NodeError::Configuration(
+                "rpc_timeout_seconds must be positive".into(),
+            ));
+        }
+        if !config.listen.ip().is_loopback() && config.admin_token_env.is_none() {
+            return Err(NodeError::Configuration(
+                "admin_token_env is required when listening beyond localhost".into(),
+            ));
+        }
         let mut chain = Chain::new(config.genesis()?, NexusProofVerifier)?;
         let mut store = BlockStore::open(&config.data_dir)?;
         store.replay(&mut chain)?;
@@ -207,6 +283,11 @@ impl Node {
             .iter()
             .map(|peer| normalize_peer(peer))
             .collect::<Result<_, _>>()?;
+        let admin_token_hash = load_admin_token(config.admin_token_env.as_deref())?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(config.rpc_timeout_seconds))
+            .build()?;
         Ok(Self {
             inner: Arc::new(NodeInner {
                 chain: Mutex::new(chain),
@@ -214,9 +295,15 @@ impl Node {
                 transactions: Mutex::new(BTreeMap::new()),
                 work: Mutex::new(BTreeMap::new()),
                 peers: RwLock::new(peers),
-                client: reqwest::Client::new(),
+                client,
                 public_url: normalize_peer(&config.public_url)?,
                 max_reorg_depth: config.max_reorg_depth,
+                admin_token_hash,
+                rpc_rate_limit_per_minute: config.rpc_rate_limit_per_minute,
+                rpc_timeout: Duration::from_secs(config.rpc_timeout_seconds),
+                rpc_max_concurrent_requests: config.rpc_max_concurrent_requests,
+                rate_windows: Mutex::new(BTreeMap::new()),
+                metrics: Metrics::default(),
             }),
         })
     }
@@ -224,16 +311,43 @@ impl Node {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/health", get(health))
+            .route("/metrics", get(metrics))
             .route("/v1/status", get(status))
             .route("/v1/accounts/{address}", get(account))
             .route("/v1/blocks/{height}", get(block_at))
-            .route("/v1/blocks", post(submit_block))
-            .route("/v1/transactions", post(submit_transaction))
-            .route("/v1/work", post(submit_work))
+            .route(
+                "/v1/blocks",
+                post(submit_block).layer(DefaultBodyLimit::max(MAX_BLOCK_BYTES)),
+            )
+            .route(
+                "/v1/transactions",
+                post(submit_transaction).layer(DefaultBodyLimit::max(MAX_TRANSACTION_BYTES)),
+            )
+            .route(
+                "/v1/work",
+                post(submit_work).layer(DefaultBodyLimit::max(MAX_WORK_BYTES)),
+            )
             .route("/v1/mempool", get(mempool))
-            .route("/v1/mine", post(mine))
-            .route("/v1/peers", get(peers).post(add_peer))
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_BLOCK_BYTES))
+            .route(
+                "/v1/mine",
+                post(mine).layer(DefaultBodyLimit::max(MAX_ADMIN_BYTES)),
+            )
+            .route(
+                "/v1/peers",
+                get(peers)
+                    .post(add_peer)
+                    .layer(DefaultBodyLimit::max(MAX_ADMIN_BYTES)),
+            )
+            .layer(
+                ServiceBuilder::new()
+                    .layer(ConcurrencyLimitLayer::new(
+                        self.inner.rpc_max_concurrent_requests,
+                    ))
+                    .layer(TimeoutLayer::with_status_code(
+                        StatusCode::REQUEST_TIMEOUT,
+                        self.inner.rpc_timeout,
+                    )),
+            )
             .with_state(self.clone())
     }
 
@@ -245,6 +359,67 @@ impl Node {
         let id = transaction.id()?;
         self.lock_chain()?.validate_transaction(transaction)?;
         Ok(id)
+    }
+
+    fn authorize(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        let Some(expected) = self.inner.admin_token_hash else {
+            return Ok(());
+        };
+        let provided = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(hash_admin_token);
+        if provided.is_some_and(|provided| bool::from(expected.ct_eq(&provided))) {
+            return Ok(());
+        }
+        self.inner
+            .metrics
+            .authentication_failures
+            .fetch_add(1, Ordering::Relaxed);
+        Err(ApiError::unauthorized(
+            "valid bearer authentication is required",
+        ))
+    }
+
+    fn check_rate_limit(&self, client: Option<SocketAddr>) -> Result<(), ApiError> {
+        let client = client
+            .map(|address| address.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let now = Instant::now();
+        let mut windows = self
+            .inner
+            .rate_windows
+            .lock()
+            .map_err(|_| ApiError::internal("rate-limit lock poisoned"))?;
+        if windows.len() >= MAX_RATE_CLIENTS && !windows.contains_key(&client) {
+            windows
+                .retain(|_, window| now.duration_since(window.started) < Duration::from_secs(60));
+            if windows.len() >= MAX_RATE_CLIENTS {
+                self.inner
+                    .metrics
+                    .rate_limited_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ApiError::capacity("rate-limit client table is full"));
+            }
+        }
+        let window = windows.entry(client).or_insert(RateWindow {
+            started: now,
+            requests: 0,
+        });
+        if now.duration_since(window.started) >= Duration::from_secs(60) {
+            window.started = now;
+            window.requests = 0;
+        }
+        if window.requests >= self.inner.rpc_rate_limit_per_minute {
+            self.inner
+                .metrics
+                .rate_limited_requests
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(ApiError::capacity("client request rate exceeded"));
+        }
+        window.requests += 1;
+        Ok(())
     }
 
     fn accept_block(&self, block: Block) -> Result<Hash, NodeError> {
@@ -263,6 +438,10 @@ impl Node {
         let mut chain = self.lock_chain()?;
         let mut store = self.lock_store()?;
         let hash = store.append_then(&block, || chain.add_block(block_for_chain))?;
+        self.inner
+            .metrics
+            .accepted_blocks
+            .fetch_add(1, Ordering::Relaxed);
         let mut transactions = self.lock_transactions()?;
         for id in included_transactions {
             transactions.remove(&id);
@@ -437,9 +616,13 @@ pub async fn serve(config: NodeConfig) -> Result<(), NodeError> {
         }
     });
     info!(listen = %config.listen, network = %config.network_name, "Nexus testnet node started");
-    axum::serve(listener, node.router())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        node.router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
@@ -449,6 +632,60 @@ async fn shutdown_signal() {
 
 async fn health() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+async fn metrics(State(node): State<Node>) -> Result<impl IntoResponse, ApiError> {
+    let chain = node.lock_chain()?;
+    let body = format!(
+        concat!(
+            "# TYPE nexus_gold_height gauge\n",
+            "nexus_gold_height {}\n",
+            "# TYPE nexus_gold_total_supply gauge\n",
+            "nexus_gold_total_supply {}\n",
+            "# TYPE nexus_gold_accepted_blocks_total counter\n",
+            "nexus_gold_accepted_blocks_total {}\n",
+            "# TYPE nexus_gold_accepted_transactions_total counter\n",
+            "nexus_gold_accepted_transactions_total {}\n",
+            "# TYPE nexus_gold_rejected_transactions_total counter\n",
+            "nexus_gold_rejected_transactions_total {}\n",
+            "# TYPE nexus_gold_accepted_work_total counter\n",
+            "nexus_gold_accepted_work_total {}\n",
+            "# TYPE nexus_gold_rejected_work_total counter\n",
+            "nexus_gold_rejected_work_total {}\n",
+            "# TYPE nexus_gold_authentication_failures_total counter\n",
+            "nexus_gold_authentication_failures_total {}\n",
+            "# TYPE nexus_gold_rate_limited_requests_total counter\n",
+            "nexus_gold_rate_limited_requests_total {}\n"
+        ),
+        chain.height(),
+        chain.total_supply(),
+        node.inner.metrics.accepted_blocks.load(Ordering::Relaxed),
+        node.inner
+            .metrics
+            .accepted_transactions
+            .load(Ordering::Relaxed),
+        node.inner
+            .metrics
+            .rejected_transactions
+            .load(Ordering::Relaxed),
+        node.inner.metrics.accepted_work.load(Ordering::Relaxed),
+        node.inner.metrics.rejected_work.load(Ordering::Relaxed),
+        node.inner
+            .metrics
+            .authentication_failures
+            .load(Ordering::Relaxed),
+        node.inner
+            .metrics
+            .rate_limited_requests
+            .load(Ordering::Relaxed),
+    );
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        body,
+    ))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -462,6 +699,8 @@ pub struct StatusResponse {
     pub pending_transactions: usize,
     pub pending_work: usize,
     pub peers: usize,
+    pub admin_auth_enabled: bool,
+    pub rpc_rate_limit_per_minute: u32,
 }
 
 async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
@@ -481,6 +720,8 @@ async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
             .read()
             .map_err(|_| NodeError::Internal("peer lock poisoned".into()))?
             .len(),
+        admin_auth_enabled: node.inner.admin_token_hash.is_some(),
+        rpc_rate_limit_per_minute: node.inner.rpc_rate_limit_per_minute,
     }))
 }
 
@@ -521,27 +762,59 @@ async fn block_at(State(node): State<Node>, AxumPath(height): AxumPath<u64>) -> 
 
 async fn submit_transaction(
     State(node): State<Node>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
     Json(transaction): Json<Transaction>,
 ) -> ApiResult<HashResponse> {
-    let id = node.validate_pending_transaction(&transaction)?;
+    node.check_rate_limit(Some(client))?;
+    let id = match node.validate_pending_transaction(&transaction) {
+        Ok(id) => id,
+        Err(error) => {
+            node.inner
+                .metrics
+                .rejected_transactions
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error.into());
+        }
+    };
     let mut transactions = node.lock_transactions()?;
     if transactions.len() >= MAX_MEMPOOL_ITEMS && !transactions.contains_key(&id) {
         return Err(ApiError::capacity("transaction mempool is full"));
     }
     transactions.insert(id, transaction);
+    node.inner
+        .metrics
+        .accepted_transactions
+        .fetch_add(1, Ordering::Relaxed);
     Ok(Json(HashResponse { hash: id }))
 }
 
 async fn submit_work(
     State(node): State<Node>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
     Json(claim): Json<WorkClaim>,
 ) -> ApiResult<HashResponse> {
+    node.check_rate_limit(Some(client))?;
     let id = claim.job_id;
+    let known_job =
+        node.lock_chain()?.pending_job(id).is_some() || node.lock_transactions()?.contains_key(&id);
+    if !known_job {
+        node.inner
+            .metrics
+            .rejected_work
+            .fetch_add(1, Ordering::Relaxed);
+        return Err(ApiError::bad_request(
+            "work claim does not reference a known job",
+        ));
+    }
     let mut work = node.lock_work()?;
     if work.len() >= MAX_MEMPOOL_ITEMS && !work.contains_key(&id) {
         return Err(ApiError::capacity("work mempool is full"));
     }
     work.insert(id, claim);
+    node.inner
+        .metrics
+        .accepted_work
+        .fetch_add(1, Ordering::Relaxed);
     Ok(Json(HashResponse { hash: id }))
 }
 
@@ -566,8 +839,12 @@ struct MineRequest {
 
 async fn mine(
     State(node): State<Node>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(request): Json<MineRequest>,
 ) -> ApiResult<HashResponse> {
+    node.check_rate_limit(Some(client))?;
+    node.authorize(&headers)?;
     let miner = parse_address(&request.miner)?;
     let timestamp = request.timestamp.unwrap_or(
         SystemTime::now()
@@ -599,8 +876,10 @@ async fn mine(
 
 async fn submit_block(
     State(node): State<Node>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
     Json(block): Json<Block>,
 ) -> ApiResult<HashResponse> {
+    node.check_rate_limit(Some(client))?;
     let blocking_node = node.clone();
     let accepted = block.clone();
     let hash = task::spawn_blocking(move || blocking_node.accept_block(accepted))
@@ -634,9 +913,13 @@ struct AddPeerRequest {
 
 async fn add_peer(
     State(node): State<Node>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(request): Json<AddPeerRequest>,
 ) -> ApiResult<Vec<String>> {
-    let peer = normalize_peer(&request.url)?;
+    node.check_rate_limit(Some(client))?;
+    node.authorize(&headers)?;
+    let peer = normalize_public_peer(&request.url)?;
     let mut peers = node
         .inner
         .peers
@@ -650,13 +933,112 @@ async fn add_peer(
 }
 
 fn normalize_peer(peer: &str) -> Result<String, NodeError> {
-    let peer = peer.trim_end_matches('/');
-    if !(peer.starts_with("http://") || peer.starts_with("https://")) {
+    let url = reqwest::Url::parse(peer)
+        .map_err(|error| NodeError::Configuration(format!("invalid peer URL: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
         return Err(NodeError::Configuration(
             "peer URLs must start with http:// or https://".into(),
         ));
     }
-    Ok(peer.to_owned())
+    if url.username() != "" || url.password().is_some() {
+        return Err(NodeError::Configuration(
+            "peer URLs cannot contain credentials".into(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() || !matches!(url.path(), "" | "/") {
+        return Err(NodeError::Configuration(
+            "peer URLs cannot contain paths, queries, or fragments".into(),
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(NodeError::Configuration(
+            "peer URLs must contain a host".into(),
+        ));
+    }
+    Ok(peer.trim_end_matches('/').to_owned())
+}
+
+fn normalize_public_peer(peer: &str) -> Result<String, NodeError> {
+    let normalized = normalize_peer(peer)?;
+    let url = reqwest::Url::parse(&normalized)
+        .map_err(|error| NodeError::Configuration(format!("invalid peer URL: {error}")))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| NodeError::Configuration("peer URLs must contain a host".into()))?;
+    let address = host.parse::<IpAddr>().map_err(|_| {
+        NodeError::Configuration(
+            "dynamically registered peers must use a public IP literal; configure trusted DNS peers in the node configuration"
+                .into(),
+        )
+    })?;
+    if !is_public_peer_address(address) {
+        return Err(NodeError::Configuration(
+            "dynamically registered peers must use a public IP address".into(),
+        ));
+    }
+    Ok(normalized)
+}
+
+fn is_public_peer_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_broadcast()
+                || address.is_documentation()
+                || address.is_unspecified()
+                || address.is_multicast())
+        }
+        IpAddr::V6(address) => {
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || is_unique_local(address)
+                || is_link_local_v6(address)
+                || is_documentation_v6(address))
+        }
+    }
+}
+
+fn is_unique_local(address: Ipv6Addr) -> bool {
+    address.octets()[0] & 0xfe == 0xfc
+}
+
+fn is_link_local_v6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    segments[0] & 0xffc0 == 0xfe80
+}
+
+fn is_documentation_v6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    segments[0] == 0x2001 && segments[1] == 0x0db8
+}
+
+fn load_admin_token(variable: Option<&str>) -> Result<Option<[u8; 32]>, NodeError> {
+    let Some(variable) = variable else {
+        return Ok(None);
+    };
+    if variable.is_empty() {
+        return Err(NodeError::Configuration(
+            "admin_token_env cannot be empty".into(),
+        ));
+    }
+    let token = env::var(variable).map_err(|_| {
+        NodeError::Configuration(format!(
+            "administrative token environment variable {variable} is not set"
+        ))
+    })?;
+    if token.len() < MIN_ADMIN_TOKEN_LENGTH {
+        return Err(NodeError::Configuration(format!(
+            "{variable} must contain at least {MIN_ADMIN_TOKEN_LENGTH} characters"
+        )));
+    }
+    Ok(Some(hash_admin_token(&token)))
+}
+
+fn hash_admin_token(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
 }
 
 fn validate_future_timestamp(timestamp: u64) -> Result<(), NodeError> {
@@ -698,6 +1080,27 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
 }
 
 impl<E: Into<NodeError>> From<E> for ApiError {
@@ -731,6 +1134,8 @@ pub enum NodeError {
     Serialization(#[from] postcard::Error),
     #[error("JSON encoding failed: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("HTTP client configuration failed: {0}")]
+    Http(#[from] reqwest::Error),
     #[error("I/O failed: {0}")]
     Io(#[from] io::Error),
     #[error("block log is corrupt: {0}")]
@@ -803,6 +1208,10 @@ mod tests {
             treasury_share_percent: 5,
             sync_interval_seconds: 10,
             max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: 64,
+            rpc_timeout_seconds: 30,
         };
         let genesis = config.genesis().unwrap();
         assert_eq!(genesis.config.treasury_share_bps, 500);
@@ -874,6 +1283,10 @@ mod tests {
             treasury_share_percent: 5,
             sync_interval_seconds: 10,
             max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: 64,
+            rpc_timeout_seconds: 30,
         };
         let node = Node::open(&config).unwrap();
         let owner = SigningKey::from_bytes(&[1; 32]);
@@ -899,6 +1312,14 @@ mod tests {
     #[test]
     fn rejects_invalid_peer_urls_and_oversized_treasury_shares() {
         assert!(normalize_peer("127.0.0.1:8080").is_err());
+        assert!(normalize_peer("http://bootstrap-1:8080").is_ok());
+        assert!(normalize_peer("http://user:password@example.com").is_err());
+        assert!(normalize_peer("https://example.com/peer").is_err());
+        assert!(normalize_public_peer("http://127.0.0.1:8080").is_err());
+        assert!(normalize_public_peer("http://10.0.0.1:8080").is_err());
+        assert!(normalize_public_peer("http://node.local:8080").is_err());
+        assert!(normalize_public_peer("https://example.com:8080").is_err());
+        assert!(normalize_public_peer("https://1.1.1.1:8080").is_ok());
         let config = NodeConfig {
             network_name: "bad".into(),
             listen: "127.0.0.1:8080".parse().unwrap(),
@@ -914,7 +1335,58 @@ mod tests {
             treasury_share_percent: 101,
             sync_interval_seconds: 10,
             max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: 64,
+            rpc_timeout_seconds: 30,
         };
         assert!(config.genesis().is_err());
+
+        let mut exposed = config;
+        exposed.treasury_share_percent = 5;
+        exposed.listen = "0.0.0.0:8080".parse().unwrap();
+        assert!(matches!(
+            Node::open(&exposed),
+            Err(NodeError::Configuration(message))
+                if message == "admin_token_env is required when listening beyond localhost"
+        ));
+    }
+
+    #[test]
+    fn loads_admin_tokens_and_limits_clients() {
+        const VARIABLE: &str = "NEXUS_GOLD_TEST_ADMIN_TOKEN";
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        env::set_var(VARIABLE, TOKEN);
+        assert_eq!(
+            load_admin_token(Some(VARIABLE)).unwrap(),
+            Some(hash_admin_token(TOKEN))
+        );
+        env::remove_var(VARIABLE);
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = NodeConfig {
+            network_name: "node-test".into(),
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir: directory.path().into(),
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(address(1).0),
+            faucet_balance: 1_000,
+            block_reward: 100,
+            max_supply: 10_000,
+            minimum_job_bounty: 10,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 10,
+            max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 1,
+            rpc_max_concurrent_requests: 1,
+            rpc_timeout_seconds: 1,
+        };
+        let node = Node::open(&config).unwrap();
+        let client = "203.0.113.1:1234".parse().unwrap();
+        assert!(node.check_rate_limit(Some(client)).is_ok());
+        assert!(node.check_rate_limit(Some(client)).is_err());
     }
 }

@@ -1,0 +1,72 @@
+# Three-node bootstrap network
+
+This deployment runs three hardened Nexus Gold public-testnet nodes on one
+Docker host. It is provider-neutral and intended as the first bootstrap
+topology before placing nodes on separate VPS providers.
+
+## Start
+
+```shell
+cd deploy/docker-compose
+cp .env.example .env
+sed -i "s|replace-with-at-least-32-random-characters|$(openssl rand -hex 32)|" .env
+docker compose config --quiet
+docker compose up --build -d
+docker compose ps
+```
+
+Status endpoints are bound to the local host:
+
+```shell
+curl http://127.0.0.1:8080/v1/status
+curl http://127.0.0.1:8081/v1/status
+curl http://127.0.0.1:8082/v1/status
+curl http://127.0.0.1:8080/metrics
+```
+
+Expose nodes through a TLS reverse proxy when deploying to public VPS hosts.
+Do not publish Docker ports directly without firewall and rate-limit rules.
+
+## Administrative requests
+
+Mining and dynamic peer registration require the bearer token stored in `.env`:
+
+```shell
+set -a
+source .env
+set +a
+
+curl -X POST http://127.0.0.1:8080/v1/peers \
+  -H "Authorization: Bearer $NEXUS_NODE_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"http://PUBLIC_IP_ADDRESS:8080"}'
+```
+
+The wallet reads the same environment variable for `nexus-wallet mine`. Never
+put the token in repository files, screenshots, shell history, or chat.
+
+## Backup
+
+Stop writes before taking a consistent volume backup:
+
+```shell
+docker compose stop
+docker run --rm \
+  -v nexus-gold-bootstrap_bootstrap-1-data:/data:ro \
+  -v "$PWD/backups:/backup" \
+  debian:bookworm-slim \
+  tar -C /data -czf /backup/bootstrap-1-$(date +%Y%m%d%H%M%S).tar.gz .
+docker compose start
+```
+
+Repeat for the other two volumes. Store backups encrypted and off-host. Test
+restoration before relying on them.
+
+## Stop
+
+```shell
+docker compose down
+```
+
+Do not use `docker compose down --volumes` unless permanently deleting all local
+chain data is intentional.

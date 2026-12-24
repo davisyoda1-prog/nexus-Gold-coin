@@ -12,5 +12,9 @@
   "minimum_job_bounty": 1000000,
   "treasury_share_percent": 5,
   "sync_interval_seconds": 10,
-  "max_reorg_depth": 64
+  "max_reorg_depth": 64,
+  "admin_token_env": "NEXUS_NODE_ADMIN_TOKEN",
+  "rpc_rate_limit_per_minute": 120,
+  "rpc_max_concurrent_requests": 64,
+  "rpc_timeout_seconds": 30
 }

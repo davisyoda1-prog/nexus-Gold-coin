@@ -24,6 +24,7 @@ INSTALL
 
 4. Start the node:
 
+   export NEXUS_NODE_ADMIN_TOKEN="$(cat "$HOME/nexus-gold/admin-token")"
    nexus-node --config "$HOME/nexus-gold/nexus-node.json"
 
 5. In another terminal, check it:
@@ -38,6 +39,7 @@ Executable:  ~/.local/bin/nexus-node
 Wallet:      ~/.local/bin/nexus-wallet
 Config:      ~/nexus-gold/nexus-node.json
 Chain data:  ~/nexus-gold/data
+Admin token: ~/nexus-gold/admin-token
 
 WALLET
 ------
@@ -52,3 +54,4 @@ Show its address and testnet balance:
 
 The wallet prompts for passwords interactively. Do not place passwords or
 private keys in shell commands, configuration files, screenshots, or chat.
+The mining command reads NEXUS_NODE_ADMIN_TOKEN from the environment.

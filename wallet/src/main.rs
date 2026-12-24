@@ -163,7 +163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let request = serde_json::json!({
                 "miner": hex::encode(wallet.address()?.0),
             });
-            submit(&client, format!("{node}/v1/mine"), &request).await?;
+            submit_admin(&client, format!("{node}/v1/mine"), &request).await?;
             println!("Mining request accepted");
         }
     }
@@ -216,6 +216,25 @@ async fn submit<T: serde::Serialize + ?Sized>(
 ) -> Result<(), reqwest::Error> {
     client
         .post(url)
+        .json(value)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+async fn submit_admin<T: serde::Serialize + ?Sized>(
+    client: &reqwest::Client,
+    url: String,
+    value: &T,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let token =
+        Zeroizing::new(std::env::var("NEXUS_NODE_ADMIN_TOKEN").map_err(|_| {
+            "NEXUS_NODE_ADMIN_TOKEN must be set to use administrative node operations"
+        })?);
+    client
+        .post(url)
+        .bearer_auth(token.as_str())
         .json(value)
         .send()
         .await?

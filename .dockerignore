@@ -1,0 +1,15 @@
+.git
+.github
+.idea
+target
+**/target
+.nexus-gold-testnet
+**/.nexus-gold-testnet
+deploy/docker-compose/.env
+deploy/docker-compose/backups
+nexus-node.json
+*.proof
+*.elf
+*.zst
+benchmarks/results
+benchmarks/graphs

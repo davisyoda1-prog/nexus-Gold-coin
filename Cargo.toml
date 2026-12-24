@@ -57,12 +57,15 @@ postcard = { version = "1.0.10", features = ["alloc", "use-std"], default-featur
 rand_core = { version = "0.6", features = ["getrandom"] }
 rpassword = "7.3"
 sha2 = "0.10"
+subtle = "2.6"
 thiserror = "1.0.61"
 axum = "0.8"
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tower = { version = "0.5", features = ["limit"] }
+tower-http = { version = "0.6", features = ["timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1.8"
