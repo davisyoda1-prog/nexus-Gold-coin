@@ -65,6 +65,9 @@ testnet node:
   transaction fees are paid entirely to miners.
 - An encrypted `nexus-wallet` CLI for addresses, balances, signed transfers,
   job publication, proof submission, and mining requests.
+- A separate `nexus-faucet` service with interactive encrypted-wallet unlock,
+  durable claim records, client and address cooldowns, daily caps, and a
+  protected balance reserve.
 
 NXG uses eight decimal places. The example testnet has a maximum supply of
 21,000,000 NXG, a 50 NXG block reward, and a 5% treasury share. These parameters
@@ -131,6 +134,27 @@ also have connect and total timeouts.
 A provider-neutral, non-root three-node deployment with persistent volumes,
 health checks, resource limits, metrics, and backup instructions is available
 in [deploy/docker-compose](deploy/docker-compose/README.md).
+
+Start the controlled faucet only after the node is healthy:
+
+```shell
+nexus-faucet --config "$HOME/nexus-gold/nexus-faucet.json"
+```
+
+The faucet binds to `127.0.0.1:8090` by default and prompts for the dedicated
+faucet-wallet password at startup. It never accepts the password as a command
+argument. Its backend endpoints are:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Faucet liveness |
+| `GET` | `/v1/status` | Public limits and 24-hour distribution |
+| `POST` | `/v1/claim` | Request the fixed testnet claim for an address |
+
+Keep the faucet behind a TLS reverse proxy before making it publicly reachable.
+Only proxy IPs listed in `trusted_proxy_ips` may supply `X-Forwarded-For`; the
+proxy must overwrite that header rather than append untrusted client input.
+The owner treasury wallet must never be configured as the faucet wallet.
 
 The approved public-testnet fork-choice and finality rules are specified in
 [docs/consensus.md](docs/consensus.md). The design requires exactly one verified

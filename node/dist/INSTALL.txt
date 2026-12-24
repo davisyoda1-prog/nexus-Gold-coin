@@ -36,7 +36,9 @@ FILES AND DATA
 --------------
 Executable:  ~/.local/bin/nexus-node
 Wallet:      ~/.local/bin/nexus-wallet
+Faucet:      ~/.local/bin/nexus-faucet
 Config:      ~/nexus-gold/nexus-node.json
+Faucet config: ~/nexus-gold/nexus-faucet.json
 Chain data:  ~/nexus-gold/data
 Admin token: ~/nexus-gold/admin-token
 
@@ -58,3 +60,13 @@ Change its password:
 The wallet prompts for passwords interactively. Do not place passwords or
 private keys in shell commands, configuration files, screenshots, or chat.
 The mining command reads NEXUS_NODE_ADMIN_TOKEN from the environment.
+
+FAUCET
+------
+The faucet uses the separate encrypted faucet wallet and prompts for its
+password at startup:
+
+   nexus-faucet --config "$HOME/nexus-gold/nexus-faucet.json"
+
+It enforces client and address cooldowns, daily distribution caps, and a
+protected reserve. Never configure it with the owner treasury wallet.

@@ -158,14 +158,14 @@ impl Transaction {
         hash_serialized(self)
     }
 
-    fn sender(&self) -> Address {
+    pub fn sender(&self) -> Address {
         match self {
             Self::Transfer { payload, .. } => payload.sender,
             Self::PublishJob { payload, .. } => payload.sender,
         }
     }
 
-    fn nonce(&self) -> Nonce {
+    pub fn nonce(&self) -> Nonce {
         match self {
             Self::Transfer { payload, .. } => payload.nonce,
             Self::PublishJob { payload, .. } => payload.nonce,

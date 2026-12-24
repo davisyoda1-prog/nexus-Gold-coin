@@ -9,9 +9,13 @@ token_file="$config_dir/admin-token"
 mkdir -p "$install_dir" "$config_dir"
 install -m 0755 "$bundle_dir/nexus-node" "$install_dir/nexus-node"
 install -m 0755 "$bundle_dir/nexus-wallet" "$install_dir/nexus-wallet"
+install -m 0755 "$bundle_dir/nexus-faucet" "$install_dir/nexus-faucet"
 
 if [[ ! -f "$config_dir/nexus-node.json" ]]; then
     install -m 0644 "$bundle_dir/nexus-node.json" "$config_dir/nexus-node.json"
+fi
+if [[ ! -f "$config_dir/nexus-faucet.json" ]]; then
+    install -m 0600 "$bundle_dir/nexus-faucet.json" "$config_dir/nexus-faucet.json"
 fi
 if [[ ! -f "$token_file" ]]; then
     umask 077
@@ -20,6 +24,9 @@ if [[ ! -f "$token_file" ]]; then
 fi
 if grep -qF "/home/CHROMEBOOK_USER" "$config_dir/nexus-node.json"; then
     sed -i "s|/home/CHROMEBOOK_USER|$HOME|" "$config_dir/nexus-node.json"
+fi
+if grep -qF "/home/CHROMEBOOK_USER" "$config_dir/nexus-faucet.json"; then
+    sed -i "s|/home/CHROMEBOOK_USER|$HOME|g" "$config_dir/nexus-faucet.json"
 fi
 
 case ":$PATH:" in
@@ -36,3 +43,5 @@ echo "  source \"$HOME/.bashrc\""
 echo "  nexus-node --config \"$config_dir/nexus-node.json\""
 echo "Create an encrypted wallet with:"
 echo "  nexus-wallet create"
+echo "Start the controlled faucet with:"
+echo "  nexus-faucet --config \"$config_dir/nexus-faucet.json\""

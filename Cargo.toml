@@ -10,6 +10,7 @@ members = [
     "chain",
     "node",
     "wallet",
+    "faucet",
     "sdk",
     "examples",
     "examples/legacy",
@@ -63,7 +64,7 @@ axum = "0.8"
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1.0"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["timeout"] }
 tracing = "0.1"

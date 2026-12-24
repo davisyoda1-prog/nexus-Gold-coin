@@ -780,12 +780,29 @@ async fn submit_transaction(
     if transactions.len() >= MAX_MEMPOOL_ITEMS && !transactions.contains_key(&id) {
         return Err(ApiError::capacity("transaction mempool is full"));
     }
+    if has_pending_nonce_conflict(&transactions, id, &transaction) {
+        return Err(ApiError::conflict(
+            "a different transaction with this sender and nonce is already pending",
+        ));
+    }
     transactions.insert(id, transaction);
     node.inner
         .metrics
         .accepted_transactions
         .fetch_add(1, Ordering::Relaxed);
     Ok(Json(HashResponse { hash: id }))
+}
+
+fn has_pending_nonce_conflict(
+    transactions: &BTreeMap<Hash, Transaction>,
+    id: Hash,
+    transaction: &Transaction,
+) -> bool {
+    transactions.iter().any(|(pending_id, pending)| {
+        *pending_id != id
+            && pending.sender() == transaction.sender()
+            && pending.nonce() == transaction.nonce()
+    })
 }
 
 async fn submit_work(
@@ -1095,6 +1112,13 @@ impl ApiError {
         }
     }
 
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
     fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -1306,6 +1330,28 @@ mod tests {
         assert!(matches!(
             node.validate_pending_transaction(&wrong_chain),
             Err(NodeError::Chain(ChainError::InvalidChainId))
+        ));
+
+        let conflicting = Transaction::signed_transfer(
+            &owner,
+            config.genesis().unwrap().config.chain_id,
+            address(3),
+            10,
+            1,
+            0,
+        )
+        .unwrap();
+        let mut pending = BTreeMap::from([(valid.id().unwrap(), valid)]);
+        assert!(has_pending_nonce_conflict(
+            &pending,
+            conflicting.id().unwrap(),
+            &conflicting
+        ));
+        pending.clear();
+        assert!(!has_pending_nonce_conflict(
+            &pending,
+            conflicting.id().unwrap(),
+            &conflicting
         ));
     }
 

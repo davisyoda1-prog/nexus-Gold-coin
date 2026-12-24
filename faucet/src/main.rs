@@ -1,0 +1,495 @@
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    extract::{connect_info::ConnectInfo, DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use clap::Parser;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use nexus_chain::{Address, Hash, Transaction};
+use nexus_faucet::{ClaimRecord, FaucetLedger, FaucetPolicy, LedgerError, PolicyError};
+use nexus_wallet::EncryptedWallet;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::{net::TcpListener, sync::Mutex};
+use tower::{limit::ConcurrencyLimitLayer, ServiceBuilder};
+use tower_http::timeout::TimeoutLayer;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
+
+const MAX_REQUEST_BYTES: usize = 4 * 1024;
+
+#[derive(Parser)]
+#[command(
+    name = "nexus-faucet",
+    about = "Rate-limited Nexus Gold testnet faucet"
+)]
+struct Cli {
+    #[arg(long, default_value = "nexus-faucet.json")]
+    config: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct FaucetConfig {
+    listen: SocketAddr,
+    node_url: String,
+    network_name: String,
+    wallet_path: String,
+    ledger_path: String,
+    faucet_address: String,
+    claim_amount: u64,
+    transaction_fee: u64,
+    reserve_balance: u64,
+    address_cooldown_seconds: u64,
+    client_cooldown_seconds: u64,
+    address_daily_limit: u64,
+    client_daily_claim_limit: u32,
+    daily_total_limit: u64,
+    #[serde(default = "default_timeout")]
+    request_timeout_seconds: u64,
+    #[serde(default = "default_concurrency")]
+    max_concurrent_requests: usize,
+    #[serde(default)]
+    trusted_proxy_ips: Vec<IpAddr>,
+}
+
+fn default_timeout() -> u64 {
+    15
+}
+
+fn default_concurrency() -> usize {
+    16
+}
+
+impl FaucetConfig {
+    fn from_path(path: impl AsRef<Path>) -> Result<Self, FaucetError> {
+        let config: Self = serde_json::from_slice(&fs::read(path)?)?;
+        config.policy()?;
+        if config.transaction_fee > config.claim_amount {
+            return Err(FaucetError::Configuration(
+                "transaction fee cannot exceed the claim amount".into(),
+            ));
+        }
+        if config.request_timeout_seconds == 0 || config.max_concurrent_requests == 0 {
+            return Err(FaucetError::Configuration(
+                "request timeout and concurrency must be positive".into(),
+            ));
+        }
+        Ok(config)
+    }
+
+    fn policy(&self) -> Result<FaucetPolicy, FaucetError> {
+        Ok(FaucetPolicy {
+            claim_amount: self.claim_amount,
+            address_cooldown_seconds: self.address_cooldown_seconds,
+            client_cooldown_seconds: self.client_cooldown_seconds,
+            address_daily_limit: self.address_daily_limit,
+            client_daily_claim_limit: self.client_daily_claim_limit,
+            daily_total_limit: self.daily_total_limit,
+        }
+        .validate()?)
+    }
+}
+
+struct Runtime {
+    signing_key: SigningKey,
+    ledger: FaucetLedger,
+}
+
+#[derive(Clone)]
+struct AppState {
+    config: FaucetConfig,
+    chain_id: Hash,
+    faucet_address: Address,
+    client: reqwest::Client,
+    runtime: Arc<Mutex<Runtime>>,
+}
+
+#[derive(Deserialize)]
+struct NodeStatus {
+    chain_id: Hash,
+}
+
+#[derive(Deserialize)]
+struct AccountResponse {
+    balance: u64,
+    next_nonce: u64,
+}
+
+#[derive(Deserialize)]
+struct MempoolResponse {
+    transactions: Vec<Transaction>,
+}
+
+#[derive(Deserialize)]
+struct ClaimRequest {
+    address: String,
+}
+
+#[derive(Serialize)]
+struct ClaimResponse {
+    transaction_id: Hash,
+    amount: u64,
+}
+
+#[derive(Serialize)]
+struct FaucetStatus {
+    faucet_address: String,
+    claim_amount: u64,
+    reserve_balance: u64,
+    distributed_last_24_hours: u64,
+    address_cooldown_seconds: u64,
+    address_daily_limit: u64,
+    daily_total_limit: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let cli = Cli::parse();
+    let config = FaucetConfig::from_path(cli.config)?;
+    let wallet = EncryptedWallet::load(expand_home(&config.wallet_path)?)?;
+    let configured_address = parse_address(&config.faucet_address)?;
+    if wallet.address()? != configured_address {
+        return Err("configured faucet address does not match the encrypted wallet".into());
+    }
+    let password = Zeroizing::new(rpassword::prompt_password("Faucet wallet password: ")?);
+    let signing_key = wallet.decrypt(password.as_str())?;
+    drop(password);
+
+    let timeout = Duration::from_secs(config.request_timeout_seconds);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(timeout)
+        .build()?;
+    let chain_id = Hash::digest(config.network_name.as_bytes());
+    let node_status: NodeStatus = client
+        .get(format!(
+            "{}/v1/status",
+            config.node_url.trim_end_matches('/')
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if node_status.chain_id != chain_id {
+        return Err("configured node belongs to a different Nexus Gold network".into());
+    }
+
+    let ledger = FaucetLedger::open(expand_home(&config.ledger_path)?, config.policy()?)?;
+    let state = AppState {
+        config: config.clone(),
+        chain_id,
+        faucet_address: configured_address,
+        client,
+        runtime: Arc::new(Mutex::new(Runtime {
+            signing_key,
+            ledger,
+        })),
+    };
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/v1/status", get(status))
+        .route("/v1/claim", post(claim))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .layer(
+            ServiceBuilder::new()
+                .layer(ConcurrencyLimitLayer::new(config.max_concurrent_requests))
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    timeout,
+                )),
+        )
+        .with_state(state);
+    let listener = TcpListener::bind(config.listen).await?;
+    info!(listen = %config.listen, "Nexus Gold testnet faucet started");
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn health() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+async fn status(State(state): State<AppState>) -> Result<Json<FaucetStatus>, ApiError> {
+    let now = unix_time()?;
+    let runtime = state.runtime.lock().await;
+    let policy = runtime.ledger.policy();
+    Ok(Json(FaucetStatus {
+        faucet_address: hex::encode(state.faucet_address.0),
+        claim_amount: policy.claim_amount,
+        reserve_balance: state.config.reserve_balance,
+        distributed_last_24_hours: runtime.ledger.distributed_last_day(now)?,
+        address_cooldown_seconds: policy.address_cooldown_seconds,
+        address_daily_limit: policy.address_daily_limit,
+        daily_total_limit: policy.daily_total_limit,
+    }))
+}
+
+async fn claim(
+    State(state): State<AppState>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<ClaimRequest>,
+) -> Result<Json<ClaimResponse>, ApiError> {
+    let client_ip = resolve_client_ip(client.ip(), &headers, &state.config.trusted_proxy_ips)?;
+    let recipient = parse_address(&request.address)?;
+    if recipient == state.faucet_address {
+        return Err(ApiError::bad_request(
+            "faucet claims cannot pay the faucet address",
+        ));
+    }
+    let now = unix_time()?;
+    let node = state.config.node_url.trim_end_matches('/');
+    let mut runtime = state.runtime.lock().await;
+    runtime.ledger.check(now, client_ip, recipient)?;
+
+    let mempool: MempoolResponse = state
+        .client
+        .get(format!("{node}/v1/mempool"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if mempool
+        .transactions
+        .iter()
+        .any(|transaction| transaction.sender() == state.faucet_address)
+    {
+        return Err(ApiError::unavailable(
+            "a faucet transaction is pending block inclusion",
+        ));
+    }
+
+    let account: AccountResponse = state
+        .client
+        .get(format!(
+            "{node}/v1/accounts/{}",
+            hex::encode(state.faucet_address.0)
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let required = state
+        .config
+        .reserve_balance
+        .checked_add(state.config.claim_amount)
+        .and_then(|amount| amount.checked_add(state.config.transaction_fee))
+        .ok_or_else(|| ApiError::internal("faucet balance requirement overflow"))?;
+    if account.balance < required {
+        return Err(ApiError::unavailable("faucet reserve protection is active"));
+    }
+
+    let transaction = Transaction::signed_transfer(
+        &runtime.signing_key,
+        state.chain_id,
+        recipient,
+        state.config.claim_amount,
+        state.config.transaction_fee,
+        account.next_nonce,
+    )?;
+    let transaction_id = transaction.id()?;
+    runtime.ledger.append(ClaimRecord {
+        timestamp: now,
+        client_ip,
+        recipient,
+        amount: state.config.claim_amount,
+        transaction_id,
+    })?;
+    state
+        .client
+        .post(format!("{node}/v1/transactions"))
+        .json(&transaction)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(Json(ClaimResponse {
+        transaction_id,
+        amount: state.config.claim_amount,
+    }))
+}
+
+fn parse_address(value: &str) -> Result<Address, FaucetError> {
+    let bytes = hex::decode(value.strip_prefix("0x").unwrap_or(value))
+        .map_err(|error| FaucetError::Configuration(format!("invalid address: {error}")))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| FaucetError::Configuration("addresses must contain 32 bytes".into()))?;
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|_| FaucetError::Configuration("address is not a valid Ed25519 key".into()))?;
+    Ok(Address(bytes))
+}
+
+fn resolve_client_ip(
+    peer: IpAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpAddr],
+) -> Result<IpAddr, ApiError> {
+    if !trusted_proxies.contains(&peer) {
+        return Ok(peer);
+    }
+    let Some(forwarded) = headers.get("x-forwarded-for") else {
+        return Ok(peer);
+    };
+    let forwarded = forwarded
+        .to_str()
+        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
+    forwarded
+        .split(',')
+        .next()
+        .map(str::trim)
+        .ok_or_else(|| ApiError::bad_request("empty X-Forwarded-For header"))?
+        .parse()
+        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For client address"))
+}
+
+fn expand_home(path: &str) -> Result<PathBuf, FaucetError> {
+    if path == "~" {
+        return Ok(PathBuf::from(std::env::var("HOME")?));
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return Ok(PathBuf::from(std::env::var("HOME")?).join(rest));
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn unix_time() -> Result<u64, ApiError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .as_secs())
+}
+
+#[derive(Debug, Error)]
+enum FaucetError {
+    #[error("faucet configuration error: {0}")]
+    Configuration(String),
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+    #[error(transparent)]
+    Wallet(#[from] nexus_wallet::WalletError),
+    #[error("faucet I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("faucet JSON failed: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("faucet HTTP client failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("environment variable failed: {0}")]
+    Environment(#[from] std::env::VarError),
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<FaucetError> for ApiError {
+    fn from(error: FaucetError) -> Self {
+        Self::bad_request(error.to_string())
+    }
+}
+
+impl From<PolicyError> for ApiError {
+    fn from(error: PolicyError) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<LedgerError> for ApiError {
+    fn from(error: LedgerError) -> Self {
+        Self::internal(error.to_string())
+    }
+}
+
+impl From<nexus_chain::ChainError> for ApiError {
+    fn from(error: nexus_chain::ChainError) -> Self {
+        Self::internal(error.to_string())
+    }
+}
+
+impl From<reqwest::Error> for ApiError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::unavailable(format!("node request failed: {error}"))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusts_forwarded_addresses_only_from_configured_proxies() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: IpAddr = "203.0.113.9".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+
+        assert_eq!(
+            resolve_client_ip(proxy, &headers, &[proxy]).unwrap(),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_client_ip(remote, &headers, &[proxy]).unwrap(),
+            remote
+        );
+    }
+}

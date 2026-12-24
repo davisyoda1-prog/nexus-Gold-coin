@@ -2681,6 +2681,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-faucet"
+version = "0.3.6"
+dependencies = [
+ "axum",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "nexus-chain",
+ "nexus-wallet",
+ "reqwest",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber 0.3.24",
+ "zeroize",
+]
+
+[[package]]
 name = "nexus-node"
 version = "0.3.6"
 dependencies = [

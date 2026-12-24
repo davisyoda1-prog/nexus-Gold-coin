@@ -37,7 +37,7 @@ jobs:
           cache-on-failure: "true"
 
       - name: Build node
-        run: cargo build --locked --release --package nexus-node --package nexus-wallet
+        run: cargo build --locked --release --package nexus-node --package nexus-wallet --package nexus-faucet
 
       - name: Package node
         run: |
@@ -46,6 +46,7 @@ jobs:
             "${{ matrix.architecture }}" \
             target/release/nexus-node \
             target/release/nexus-wallet \
+            target/release/nexus-faucet \
             dist
 
       - name: Attest archive
