@@ -6,9 +6,8 @@ IMPORTANT
 This is experimental public-testnet software. Testnet NXG is not represented
 as having monetary value. This bundle is not the official nexus.xyz network.
 
-The included faucet address is a public test vector. Never use it for anything
-valuable. The treasury address is the disclosed owner wallet public key; its
-encrypted private key is not included.
+The faucet and treasury addresses are disclosed public keys. Their encrypted
+private keys are not included. Keep the owner and faucet wallet files separate.
 
 INSTALL
 -------

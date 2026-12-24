@@ -5,7 +5,7 @@
   "data_dir": "/data",
   "peers": ["http://bootstrap-2:8080", "http://bootstrap-3:8080"],
   "treasury_address": "f831dae465b22f1bdb18c250c14465f795ad42f3959f4f3a8648e1b98979872b",
-  "faucet_address": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "faucet_address": "ca481485be16b6566635fc1de5fdfff67a4a2e8f23fe28606f2085447c459e25",
   "faucet_balance": 100000000000000,
   "block_reward": 5000000000,
   "max_supply": 2100000000000000,
