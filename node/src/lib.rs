@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::{net::TcpListener, task, time};
-use tower::{limit::ConcurrencyLimitLayer, ServiceBuilder};
+use tower::{limit::GlobalConcurrencyLimitLayer, ServiceBuilder};
 use tower_http::timeout::TimeoutLayer;
 use tracing::{info, warn};
 
@@ -287,6 +287,7 @@ impl Node {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(config.rpc_timeout_seconds))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             inner: Arc::new(NodeInner {
@@ -343,7 +344,7 @@ impl Node {
             )
             .layer(
                 ServiceBuilder::new()
-                    .layer(ConcurrencyLimitLayer::new(
+                    .layer(GlobalConcurrencyLimitLayer::new(
                         self.inner.rpc_max_concurrent_requests,
                     ))
                     .layer(TimeoutLayer::with_status_code(
@@ -548,7 +549,7 @@ impl Node {
             if local_height >= remote.height {
                 continue;
             }
-            let mut candidate = Vec::with_capacity(remote.height as usize);
+            let mut candidate = Vec::new();
             for height in 1..=remote.height {
                 let Ok(response) = self
                     .inner
@@ -564,7 +565,7 @@ impl Node {
                 };
                 candidate.push(block);
             }
-            if candidate.len() != remote.height as usize {
+            if u64::try_from(candidate.len()).ok() != Some(remote.height) {
                 continue;
             }
             if let Err(error) = self.accept_branch(candidate, remote.tip) {
@@ -630,6 +631,17 @@ pub async fn serve(config: NodeConfig) -> Result<(), NodeError> {
 }
 
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to register SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
 
@@ -1154,7 +1166,7 @@ fn normalize_public_peer(peer: &str) -> Result<String, NodeError> {
     let host = url
         .host_str()
         .ok_or_else(|| NodeError::Configuration("peer URLs must contain a host".into()))?;
-    let address = host.parse::<IpAddr>().map_err(|_| {
+    let address = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().map_err(|_| {
         NodeError::Configuration(
             "dynamically registered peers must use a public IP literal; configure trusted DNS peers in the node configuration"
                 .into(),
@@ -1180,6 +1192,9 @@ fn is_public_peer_address(address: IpAddr) -> bool {
                 || address.is_multicast())
         }
         IpAddr::V6(address) => {
+            if let Some(address) = address.to_ipv4_mapped() {
+                return is_public_peer_address(IpAddr::V4(address));
+            }
             !(address.is_loopback()
                 || address.is_unspecified()
                 || address.is_multicast()
@@ -1565,6 +1580,11 @@ mod tests {
         assert!(normalize_public_peer("http://node.local:8080").is_err());
         assert!(normalize_public_peer("https://example.com:8080").is_err());
         assert!(normalize_public_peer("https://1.1.1.1:8080").is_ok());
+        assert!(normalize_public_peer("https://[2606:4700:4700::1111]:8080").is_ok());
+        assert!(normalize_public_peer("http://[::1]:8080").is_err());
+        assert!(normalize_public_peer("http://[::ffff:127.0.0.1]:8080").is_err());
+        assert!(normalize_public_peer("http://[::ffff:10.0.0.1]:8080").is_err());
+        assert!(normalize_public_peer("http://[::ffff:1.1.1.1]:8080").is_ok());
         let config = NodeConfig {
             network_name: "bad".into(),
             listen: "127.0.0.1:8080".parse().unwrap(),

@@ -32,7 +32,6 @@ nexus-profiler = { path = "./macros/profiler" }
 legacy = ["dep:ark-serialize", "dep:nexus-core-legacy"]
 legacy-nova = ["legacy"]
 legacy-hypernova = ["legacy"]
-legacy-jolt = ["legacy"]
 
 [lib]
 doctest = false
