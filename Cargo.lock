@@ -2789,6 +2789,7 @@ version = "0.3.6"
 dependencies = [
  "nexus-vm 0.3.6",
  "nexus-vm-prover",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2858,7 +2859,9 @@ dependencies = [
  "axum",
  "clap",
  "hex",
+ "libc",
  "nexus-chain",
+ "nexus-core 0.3.6",
  "postcard",
  "reqwest",
  "serde",

@@ -13,8 +13,9 @@ use stwo::{
         verifier::{verify, VerificationError},
     },
     prover::{
-        backend::simd::SimdBackend, poly::circle::PolyOps, prove, CommitmentSchemeProver,
-        ComponentProver, ProvingError,
+        backend::simd::{m31::LOG_N_LANES, SimdBackend},
+        poly::circle::PolyOps,
+        prove, CommitmentSchemeProver, ComponentProver, ProvingError,
     },
 };
 use stwo_constraint_framework::TraceLocationAllocator;
@@ -79,6 +80,9 @@ pub type BaseComponent = (
 );
 /// Base extensions used in conjunction with [`BaseComponent`]. These components are always enabled and are not accessible
 /// to downstream crates. ram_init_final() modifies multiplicities for multiplicity256(), so the ordering between these is important.
+/// Maximum trace log size accepted by the verifier to prevent unbounded memory allocation.
+pub const MAX_VERIFIER_LOG_SIZE: u32 = 22;
+
 const BASE_EXTENSIONS: &[ExtensionComponent] = &[
     ExtensionComponent::final_reg(),
     ExtensionComponent::bit_op_multiplicity(),
@@ -340,6 +344,11 @@ impl<C: MachineChip + Sync> Machine<C> {
                 "log size len mismatch".to_string(),
             ));
         }
+        if proof.commitments.len() <= INTERACTION_TRACE_IDX {
+            return Err(VerificationError::InvalidStructure(
+                "missing proof commitments".to_string(),
+            ));
+        }
         if claimed_sum.iter().sum::<SecureField>() != SecureField::zero() {
             return Err(VerificationError::InvalidStructure(
                 "claimed logup sum is not zero".to_string(),
@@ -348,6 +357,14 @@ impl<C: MachineChip + Sync> Machine<C> {
 
         let extensions_config = ExtensionsConfig::from(extensions);
         let extensions_iter = BASE_EXTENSIONS.iter().chain(extensions);
+        Self::validate_verifier_bounds(
+            &all_log_sizes,
+            extensions_iter.clone(),
+            program_info,
+            init_memory,
+            exit_code,
+            output_memory,
+        )?;
 
         let config = PcsConfig::default();
         let verifier_channel = &mut Blake2sChannel::default();
@@ -492,6 +509,77 @@ impl<C: MachineChip + Sync> Machine<C> {
             .max()
             .expect("sizes is empty")
     }
+
+    fn validate_verifier_bounds<'a>(
+        all_log_sizes: &[u32],
+        extensions: impl Iterator<Item = &'a ExtensionComponent>,
+        program_info: &ProgramInfo,
+        init_memory: &[MemoryInitializationEntry],
+        exit_code: &[PublicOutputEntry],
+        output_memory: &[PublicOutputEntry],
+    ) -> Result<(), VerificationError> {
+        let main_log_size = all_log_sizes[0];
+        if !(PreprocessedTraces::MIN_LOG_SIZE..=MAX_VERIFIER_LOG_SIZE).contains(&main_log_size) {
+            return Err(VerificationError::InvalidStructure(format!(
+                "invalid main trace log_size {main_log_size}"
+            )));
+        }
+        if program_info.program.len() > (1usize << main_log_size) {
+            return Err(VerificationError::InvalidStructure(
+                "program is longer than trace size".to_string(),
+            ));
+        }
+        if let Some(first) = program_info.program.first() {
+            let base_pc = first.pc;
+            for (idx, entry) in program_info.program.iter().enumerate() {
+                let expected_pc = (idx * nexus_vm::WORD_SIZE)
+                    .checked_add(base_pc as usize)
+                    .and_then(|value| u32::try_from(value).ok());
+                if expected_pc != Some(entry.pc) {
+                    return Err(VerificationError::InvalidStructure(
+                        "program instructions are not contiguous".to_string(),
+                    ));
+                }
+            }
+        }
+        let ram_entries = init_memory
+            .len()
+            .checked_add(exit_code.len())
+            .and_then(|sum| sum.checked_add(output_memory.len()))
+            .ok_or_else(|| {
+                VerificationError::InvalidStructure("memory initialization size overflow".into())
+            })?;
+
+        for (ext, &log_size) in extensions.zip(all_log_sizes.get(1..).unwrap_or_default()) {
+            if !(LOG_N_LANES..=MAX_VERIFIER_LOG_SIZE).contains(&log_size) {
+                return Err(VerificationError::InvalidStructure(format!(
+                    "invalid extension trace log_size {log_size}"
+                )));
+            }
+            let valid_size = match ext {
+                ExtensionComponent::FinalReg(_) => log_size == 5,
+                ExtensionComponent::BitOpMultiplicity(_) => log_size == 8,
+                ExtensionComponent::Multiplicity8(_) => log_size == LOG_N_LANES,
+                ExtensionComponent::Multiplicity16(_) => log_size == 4,
+                ExtensionComponent::Multiplicity32(_) => log_size == 5,
+                ExtensionComponent::Multiplicity128(_) => log_size == 7,
+                ExtensionComponent::Multiplicity256(_) => log_size == 8,
+                ExtensionComponent::RamInitFinal(_) => (1usize << log_size) >= ram_entries,
+                ExtensionComponent::XorTable(_) | ExtensionComponent::BitNotAndTable(_) => {
+                    log_size == 12
+                }
+                ExtensionComponent::BitRotateTable(_) => log_size == 11,
+                ExtensionComponent::KeccakRound(_)
+                | ExtensionComponent::PermutationMemoryCheck(_) => true,
+            };
+            if !valid_size {
+                return Err(VerificationError::InvalidStructure(format!(
+                    "invalid log_size {log_size} for extension {ext:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -517,7 +605,7 @@ mod tests {
 
         let proof = Machine::<BaseComponent>::prove(&program_trace, &view).unwrap();
         Machine::<BaseComponent>::verify(
-            proof,
+            proof.clone(),
             view.get_program_memory(),
             &[],
             &[
@@ -530,5 +618,47 @@ mod tests {
             view.get_public_output(),
         )
         .unwrap();
+
+        let mut oversized = proof.clone();
+        oversized.log_size[0] = MAX_VERIFIER_LOG_SIZE + 1;
+        assert!(matches!(
+            Machine::<BaseComponent>::verify(
+                oversized,
+                view.get_program_memory(),
+                &[],
+                &[],
+                view.get_exit_code(),
+                view.get_public_output(),
+            ),
+            Err(VerificationError::InvalidStructure(_))
+        ));
+
+        let mut undersized = proof.clone();
+        undersized.log_size[0] = 2;
+        assert!(matches!(
+            Machine::<BaseComponent>::verify(
+                undersized,
+                view.get_program_memory(),
+                &[],
+                &[],
+                view.get_exit_code(),
+                view.get_public_output(),
+            ),
+            Err(VerificationError::InvalidStructure(_))
+        ));
+
+        let mut truncated_sum = proof;
+        truncated_sum.claimed_sum.pop();
+        assert!(matches!(
+            Machine::<BaseComponent>::verify(
+                truncated_sum,
+                view.get_program_memory(),
+                &[],
+                &[],
+                view.get_exit_code(),
+                view.get_public_output(),
+            ),
+            Err(VerificationError::InvalidStructure(_))
+        ));
     }
 }

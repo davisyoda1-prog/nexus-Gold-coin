@@ -39,6 +39,8 @@ struct MinerConfig {
     max_program_bytes: usize,
     max_public_input_bytes: usize,
     max_private_input_bytes: usize,
+    #[serde(default)]
+    expected_genesis_hash: Option<String>,
 }
 
 impl MinerConfig {
@@ -67,12 +69,22 @@ impl MinerConfig {
 #[derive(Clone, Deserialize)]
 struct StatusResponse {
     chain_id: Hash,
+    genesis_hash: Hash,
+    tip: Hash,
 }
 
 #[derive(Clone, Deserialize)]
 struct JobSummary {
     id: Hash,
     bounty: u64,
+}
+
+#[derive(Serialize)]
+struct SubmitWorkRequest {
+    job_id: Hash,
+    public_output: Vec<u8>,
+    proof: Vec<u8>,
+    miner: String,
 }
 
 #[derive(Serialize)]
@@ -85,6 +97,7 @@ struct Miner {
     client: Client,
     node_url: String,
     chain_id: Hash,
+    genesis_hash: Hash,
     miner_address: nexus_chain::Address,
     admin_token: Arc<str>,
     failures: BTreeMap<Hash, Instant>,
@@ -125,11 +138,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    if let Some(expected) = config.expected_genesis_hash.as_deref() {
+        let bytes = hex::decode(expected.strip_prefix("0x").unwrap_or(expected))?;
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| MinerError::Configuration("genesis hash must contain 32 bytes".into()))?;
+        if status.genesis_hash != Hash(bytes) {
+            return Err(MinerError::Configuration(
+                "configured node has a different Nexus Gold genesis hash".into(),
+            )
+            .into());
+        }
+    }
     let mut miner = Miner {
         config,
         client,
         node_url,
         chain_id: expected_chain_id,
+        genesis_hash: status.genesis_hash,
         miner_address,
         admin_token: admin_token.into(),
         failures: BTreeMap::new(),
@@ -158,6 +184,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 impl Miner {
     async fn mine_once(&mut self) -> Result<(), MinerError> {
+        let status: StatusResponse =
+            get_json(&self.client, &format!("{}/v1/status", self.node_url)).await?;
+        if status.chain_id != self.chain_id || status.genesis_hash != self.genesis_hash {
+            return Err(MinerError::Configuration(
+                "node network or genesis changed unexpectedly".into(),
+            ));
+        }
         let jobs: Vec<JobSummary> =
             get_json(&self.client, &format!("{}/v1/jobs", self.node_url)).await?;
         let now = Instant::now();
@@ -174,27 +207,36 @@ impl Miner {
             get_json(&self.client, &format!("{}/v1/jobs/{id}", self.node_url)).await?;
         self.validate_job_size(&pending)?;
         let private_input = self.private_input(job.id)?;
-        let chain_id = self.chain_id;
-        let miner = self.miner_address;
-        let claim = match task::spawn_blocking(move || {
-            prove_and_verify(pending, private_input, chain_id, miner)
-        })
-        .await
-        {
-            Ok(Ok(claim)) => claim,
-            Ok(Err(error)) => {
-                self.defer(job.id);
-                return Err(error);
-            }
-            Err(error) => {
-                self.defer(job.id);
-                return Err(MinerError::Task(error.to_string()));
-            }
+        let context = WorkContext {
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
+            parent: status.tip,
+            job_id: pending.id,
+            miner: self.miner_address,
         };
+        let claim =
+            match task::spawn_blocking(move || prove_and_verify(pending, private_input, context))
+                .await
+            {
+                Ok(Ok(claim)) => claim,
+                Ok(Err(error)) => {
+                    self.defer(job.id);
+                    return Err(error);
+                }
+                Err(error) => {
+                    self.defer(job.id);
+                    return Err(MinerError::Task(error.to_string()));
+                }
+            };
         post_json::<_, serde_json::Value>(
             &self.client,
             &format!("{}/v1/work", self.node_url),
-            &claim,
+            &SubmitWorkRequest {
+                job_id: claim.job_id,
+                public_output: claim.public_output,
+                proof: claim.proof,
+                miner: hex::encode(self.miner_address.0),
+            },
             None,
         )
         .await?;
@@ -254,15 +296,9 @@ impl Miner {
 fn prove_and_verify(
     pending: PendingJobInfo,
     private_input: Vec<u8>,
-    chain_id: Hash,
-    miner: nexus_chain::Address,
+    context: WorkContext,
 ) -> Result<WorkClaim, MinerError> {
     let elf = nexus_core::nvm::ElfFile::from_bytes(&pending.job.program)?;
-    let context = WorkContext {
-        chain_id,
-        job_id: pending.id,
-        miner,
-    };
     let (view, trace) = nexus_core::nvm::k_trace(
         elf,
         &context.associated_data(),

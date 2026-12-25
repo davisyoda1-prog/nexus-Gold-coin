@@ -54,7 +54,11 @@ proofs as equal work would make branch weight gameable.
   genesis state, not from untrusted peer scores.
 
 This is longest-valid-chain consensus gated by useful work. It does not claim
-that all useful computations have equal real-world cost.
+that all useful computations have equal real-world cost. In this alpha testnet,
+consensus does not yet measure verified proof complexity or prevent a miner
+from publishing and proving its own trivial job for the same per-block issuance
+and fork-choice weight; bootstrap nodes should therefore rely on trusted
+network operators until cumulative execution-cost weighting is enforced.
 
 ## Reorganizations and finality
 

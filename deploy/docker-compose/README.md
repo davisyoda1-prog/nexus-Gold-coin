@@ -15,7 +15,7 @@ intentionally make node startup fail closed.
 ```shell
 cd deploy/docker-compose
 cp .env.example .env
-sed -i "s|replace-with-at-least-32-random-characters|$(openssl rand -hex 32)|" .env
+sed -i "s|^NEXUS_NODE_ADMIN_TOKEN=.*|NEXUS_NODE_ADMIN_TOKEN=$(openssl rand -hex 32)|" .env
 docker compose config --quiet
 docker compose up --build -d
 docker compose ps

@@ -2,17 +2,19 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     net::IpAddr,
-    path::Path,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use nexus_chain::{Address, Amount, Hash};
+use nexus_chain::{Address, Amount, Hash, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const MAX_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
+const COMPACT_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FaucetPolicy {
@@ -60,59 +62,130 @@ pub struct ClaimRecord {
     pub recipient: Address,
     pub amount: Amount,
     pub transaction_id: Hash,
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default)]
+    pub transaction: Option<Transaction>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum LedgerEntry {
+    Delivered { delivered_transaction_id: Hash },
+    Claim(Box<ClaimRecord>),
 }
 
 pub struct FaucetLedger {
     policy: FaucetPolicy,
     records: Vec<ClaimRecord>,
     file: File,
+    path: PathBuf,
 }
 
 impl FaucetLedger {
     pub fn open(path: impl AsRef<Path>, policy: FaucetPolicy) -> Result<Self, LedgerError> {
-        let path = path.as_ref();
+        let path = path.as_ref().to_path_buf();
         let policy = policy.validate()?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let mut records = Vec::new();
+        let mut records: Vec<ClaimRecord> = Vec::new();
+        let mut truncate_to = None;
+        let mut file_size = 0_u64;
         if path.exists() {
-            let metadata = fs::metadata(path)?;
-            if metadata.len() > MAX_LEDGER_BYTES {
-                return Err(LedgerError::TooLarge(metadata.len()));
+            let metadata = fs::metadata(&path)?;
+            file_size = metadata.len();
+            if file_size > MAX_LEDGER_BYTES {
+                return Err(LedgerError::TooLarge(file_size));
             }
-            for (index, line) in BufReader::new(File::open(path)?).lines().enumerate() {
-                let line = line?;
-                if !line.trim().is_empty() {
-                    records.push(serde_json::from_str(&line).map_err(|error| {
-                        LedgerError::InvalidRecord {
-                            line: index + 1,
-                            error,
+            let mut reader = BufReader::new(File::open(&path)?);
+            let mut line = String::new();
+            let mut line_number = 0_usize;
+            let mut valid_offset = 0_u64;
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line)?;
+                if read == 0 {
+                    break;
+                }
+                line_number += 1;
+                let ended_with_newline = line.ends_with('\n');
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    valid_offset += read as u64;
+                    continue;
+                }
+                if !ended_with_newline {
+                    truncate_to = Some(valid_offset);
+                    break;
+                }
+                match serde_json::from_str::<LedgerEntry>(trimmed) {
+                    Ok(LedgerEntry::Claim(record)) => {
+                        records.push(*record);
+                        valid_offset += read as u64;
+                    }
+                    Ok(LedgerEntry::Delivered {
+                        delivered_transaction_id,
+                    }) => {
+                        if let Some(record) = records
+                            .iter_mut()
+                            .rev()
+                            .find(|record| record.transaction_id == delivered_transaction_id)
+                        {
+                            record.delivered = true;
+                            record.transaction = None;
                         }
-                    })?);
+                        valid_offset += read as u64;
+                    }
+                    Err(error) => {
+                        let current_pos = valid_offset + read as u64;
+                        if current_pos == file_size {
+                            truncate_to = Some(valid_offset);
+                            break;
+                        }
+                        return Err(LedgerError::InvalidRecord {
+                            line: line_number,
+                            error,
+                        });
+                    }
                 }
             }
         }
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        options.create(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(path)?;
+        let mut file = options.open(&path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        Ok(Self {
+        if let Some(valid_offset) = truncate_to {
+            file.set_len(valid_offset)?;
+            file.sync_data()?;
+            file_size = valid_offset;
+        }
+        file.seek(SeekFrom::End(0))?;
+        let mut ledger = Self {
             policy,
             records,
             file,
-        })
+            path,
+        };
+        if file_size >= COMPACT_LEDGER_BYTES {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            ledger.compact(now)?;
+        }
+        Ok(ledger)
     }
 
     pub fn check(
@@ -122,32 +195,33 @@ impl FaucetLedger {
         recipient: Address,
     ) -> Result<(), PolicyError> {
         let cutoff = now.saturating_sub(SECONDS_PER_DAY);
-        let recent = self
-            .records
-            .iter()
-            .filter(|record| record.timestamp >= cutoff);
-
         let mut address_total = 0_u64;
         let mut total = 0_u64;
         let mut client_claims = 0_u32;
         let mut last_address_claim = None;
         let mut last_client_claim = None;
-        for record in recent {
-            total = total
-                .checked_add(record.amount)
-                .ok_or(PolicyError::AmountOverflow)?;
+        for record in &self.records {
             if record.recipient == recipient {
-                address_total = address_total
-                    .checked_add(record.amount)
-                    .ok_or(PolicyError::AmountOverflow)?;
                 last_address_claim =
                     Some(last_address_claim.unwrap_or(0_u64).max(record.timestamp));
             }
             if record.client_ip == client_ip {
-                client_claims = client_claims
-                    .checked_add(1)
-                    .ok_or(PolicyError::AmountOverflow)?;
                 last_client_claim = Some(last_client_claim.unwrap_or(0_u64).max(record.timestamp));
+            }
+            if record.timestamp >= cutoff {
+                total = total
+                    .checked_add(record.amount)
+                    .ok_or(PolicyError::AmountOverflow)?;
+                if record.recipient == recipient {
+                    address_total = address_total
+                        .checked_add(record.amount)
+                        .ok_or(PolicyError::AmountOverflow)?;
+                }
+                if record.client_ip == client_ip {
+                    client_claims = client_claims
+                        .checked_add(1)
+                        .ok_or(PolicyError::AmountOverflow)?;
+                }
             }
         }
         enforce_cooldown(
@@ -177,11 +251,100 @@ impl FaucetLedger {
     }
 
     pub fn append(&mut self, record: ClaimRecord) -> Result<(), LedgerError> {
-        let mut bytes = serde_json::to_vec(&record)?;
-        bytes.push(b'\n');
-        self.file.write_all(&bytes)?;
-        self.file.sync_data()?;
+        let entry = LedgerEntry::Claim(Box::new(record.clone()));
+        self.append_entry(&entry)?;
         self.records.push(record);
+        if self.file.metadata()?.len() >= COMPACT_LEDGER_BYTES {
+            self.compact(
+                self.records
+                    .last()
+                    .map(|record| record.timestamp)
+                    .unwrap_or(0),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_delivered(&mut self, transaction_id: Hash) -> Result<(), LedgerError> {
+        self.append_entry(&LedgerEntry::Delivered {
+            delivered_transaction_id: transaction_id,
+        })?;
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .rev()
+            .find(|record| record.transaction_id == transaction_id)
+        {
+            record.delivered = true;
+            record.transaction = None;
+        }
+        Ok(())
+    }
+
+    pub fn pending_payouts(&self) -> Vec<ClaimRecord> {
+        self.records
+            .iter()
+            .filter(|record| !record.delivered && record.transaction.is_some())
+            .cloned()
+            .collect()
+    }
+
+    pub fn compact(&mut self, now: u64) -> Result<(), LedgerError> {
+        let retention = SECONDS_PER_DAY
+            .max(self.policy.address_cooldown_seconds)
+            .max(self.policy.client_cooldown_seconds);
+        let cutoff = now.saturating_sub(retention);
+        let retained: Vec<ClaimRecord> = self
+            .records
+            .iter()
+            .filter(|record| record.timestamp >= cutoff || !record.delivered)
+            .cloned()
+            .collect();
+        let temporary_path = self.path.with_extension("jsonl.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temporary = options.open(&temporary_path)?;
+        for record in &retained {
+            let mut bytes = serde_json::to_vec(&LedgerEntry::Claim(Box::new(record.clone())))?;
+            bytes.push(b'\n');
+            temporary.write_all(&bytes)?;
+        }
+        temporary.sync_all()?;
+        drop(temporary);
+        fs::rename(&temporary_path, &self.path)?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        let mut reopened_options = OpenOptions::new();
+        reopened_options.read(true).write(true);
+        let mut reopened = reopened_options.open(&self.path)?;
+        reopened.seek(SeekFrom::End(0))?;
+        self.file = reopened;
+        self.records = retained;
+        Ok(())
+    }
+
+    fn append_entry(&mut self, entry: &LedgerEntry) -> Result<(), LedgerError> {
+        let mut bytes = serde_json::to_vec(entry)?;
+        bytes.push(b'\n');
+        let original_len = self.file.seek(SeekFrom::End(0))?;
+        if let Err(error) = self
+            .file
+            .write_all(&bytes)
+            .and_then(|()| self.file.sync_data())
+        {
+            let _ = self.file.set_len(original_len);
+            let _ = self.file.sync_data();
+            let _ = self.file.seek(SeekFrom::End(0));
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -281,6 +444,8 @@ mod tests {
                 recipient: address(1),
                 amount: 100,
                 transaction_id: Hash([1; 32]),
+                delivered: true,
+                transaction: None,
             })
             .unwrap();
         assert!(matches!(
@@ -295,6 +460,8 @@ mod tests {
                 recipient: address(1),
                 amount: 100,
                 transaction_id: Hash([2; 32]),
+                delivered: true,
+                transaction: None,
             })
             .unwrap();
         assert!(matches!(
@@ -308,11 +475,34 @@ mod tests {
                 recipient: address(2),
                 amount: 100,
                 transaction_id: Hash([3; 32]),
+                delivered: true,
+                transaction: None,
             })
             .unwrap();
         assert!(matches!(
             ledger.check(130, other_client, address(3)),
             Err(PolicyError::TotalDailyLimit)
+        ));
+
+        // Cooldowns longer than 24 hours remain enforced across days.
+        let mut long_policy = policy();
+        long_policy.address_cooldown_seconds = 2 * SECONDS_PER_DAY;
+        let mut long_ledger =
+            FaucetLedger::open(directory.path().join("long.jsonl"), long_policy).unwrap();
+        long_ledger
+            .append(ClaimRecord {
+                timestamp: 100,
+                client_ip: client,
+                recipient: address(4),
+                amount: 100,
+                transaction_id: Hash([4; 32]),
+                delivered: true,
+                transaction: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            long_ledger.check(100 + SECONDS_PER_DAY + 10, client, address(4)),
+            Err(PolicyError::Cooldown { .. })
         ));
     }
 
@@ -329,11 +519,22 @@ mod tests {
                 recipient: address(1),
                 amount: 100,
                 transaction_id: Hash([1; 32]),
+                delivered: false,
+                transaction: None,
             })
             .unwrap();
+        ledger.mark_delivered(Hash([1; 32])).unwrap();
         drop(ledger);
 
-        let ledger = FaucetLedger::open(&path, policy()).unwrap();
+        // Simulate a partial trailing record from an interrupted write.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"timestamp":200"#).unwrap();
+        drop(file);
+
+        let mut ledger = FaucetLedger::open(&path, policy()).unwrap();
+        assert_eq!(ledger.distributed_last_day(101).unwrap(), 100);
+        assert!(ledger.pending_payouts().is_empty());
+        ledger.compact(101).unwrap();
         assert_eq!(ledger.distributed_last_day(101).unwrap(), 100);
         #[cfg(unix)]
         {

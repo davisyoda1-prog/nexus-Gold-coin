@@ -1,7 +1,7 @@
 use std::{path::PathBuf, str::FromStr};
 
 use clap::{Parser, Subcommand};
-use nexus_chain::{Address, Hash, Job, Transaction, WorkClaim, COIN_SYMBOL};
+use nexus_chain::{Address, Hash, Job, Transaction, COIN_SYMBOL};
 use nexus_wallet::{format_nxg, parse_nxg, EncryptedWallet};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -19,6 +19,8 @@ struct Cli {
         global = true
     )]
     network: String,
+    #[arg(long, global = true)]
+    genesis_hash: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -69,6 +71,17 @@ struct AccountResponse {
 #[derive(Deserialize)]
 struct StatusResponse {
     chain_id: Hash,
+    genesis_hash: Hash,
+}
+
+#[derive(Deserialize)]
+struct MempoolResponse {
+    transactions: Vec<Transaction>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: String,
 }
 
 #[tokio::main]
@@ -78,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node = cli.node.trim_end_matches('/');
     let client = reqwest::Client::new();
     let expected_chain = Hash::digest(cli.network.as_bytes());
+    let expected_genesis = cli.genesis_hash.as_deref().map(parse_hash).transpose()?;
 
     match cli.command {
         Command::Create => {
@@ -113,23 +127,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", hex::encode(wallet.address()?.0));
         }
         Command::Balance => {
-            verify_network(&client, node, expected_chain).await?;
+            verify_network(&client, node, expected_chain, expected_genesis).await?;
             let wallet = EncryptedWallet::load(wallet_path)?;
             let account = fetch_account(&client, node, wallet.address()?).await?;
             println!("{} {COIN_SYMBOL}", format_nxg(account.balance));
         }
         Command::Send { to, amount, fee } => {
-            verify_network(&client, node, expected_chain).await?;
+            let genesis_hash =
+                verify_network(&client, node, expected_chain, expected_genesis).await?;
             let wallet = EncryptedWallet::load(wallet_path)?;
             let signing_key = unlock(&wallet)?;
-            let account = fetch_account(&client, node, wallet.address()?).await?;
+            let address = wallet.address()?;
+            let account = fetch_account(&client, node, address).await?;
+            let nonce =
+                next_pending_aware_nonce(&client, node, address, account.next_nonce).await?;
             let transaction = Transaction::signed_transfer(
                 &signing_key,
                 expected_chain,
+                genesis_hash,
                 parse_address(&to)?,
                 parse_nxg(&amount)?,
                 parse_nxg(&fee)?,
-                account.next_nonce,
+                nonce,
             )?;
             submit(&client, format!("{node}/v1/transactions"), &transaction).await?;
             println!("Transaction submitted: {:?}", transaction.id()?);
@@ -141,13 +160,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bounty,
             fee,
         } => {
-            verify_network(&client, node, expected_chain).await?;
+            let genesis_hash =
+                verify_network(&client, node, expected_chain, expected_genesis).await?;
             let wallet = EncryptedWallet::load(wallet_path)?;
             let signing_key = unlock(&wallet)?;
-            let account = fetch_account(&client, node, wallet.address()?).await?;
+            let address = wallet.address()?;
+            let account = fetch_account(&client, node, address).await?;
+            let nonce =
+                next_pending_aware_nonce(&client, node, address, account.next_nonce).await?;
             let transaction = Transaction::signed_job(
                 &signing_key,
                 expected_chain,
+                genesis_hash,
                 Job {
                     program: std::fs::read(program)?,
                     public_input: read_optional(public_input)?,
@@ -155,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 parse_nxg(&bounty)?,
                 parse_nxg(&fee)?,
-                account.next_nonce,
+                nonce,
             )?;
             let job_id = transaction.id()?;
             submit(&client, format!("{node}/v1/transactions"), &transaction).await?;
@@ -166,17 +190,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             proof,
             public_output,
         } => {
-            verify_network(&client, node, expected_chain).await?;
-            let claim = WorkClaim {
-                job_id: parse_hash(&job_id)?,
-                public_output: read_optional(public_output)?,
-                proof: std::fs::read(proof)?,
-            };
-            submit(&client, format!("{node}/v1/work"), &claim).await?;
+            verify_network(&client, node, expected_chain, expected_genesis).await?;
+            let wallet = EncryptedWallet::load(wallet_path)?;
+            let request = serde_json::json!({
+                "job_id": parse_hash(&job_id)?,
+                "public_output": read_optional(public_output)?,
+                "proof": std::fs::read(proof)?,
+                "miner": hex::encode(wallet.address()?.0),
+            });
+            submit(&client, format!("{node}/v1/work"), &request).await?;
             println!("Work submitted for job: {job_id}");
         }
         Command::Mine => {
-            verify_network(&client, node, expected_chain).await?;
+            verify_network(&client, node, expected_chain, expected_genesis).await?;
             let wallet = EncryptedWallet::load(wallet_path)?;
             let request = serde_json::json!({
                 "miner": hex::encode(wallet.address()?.0),
@@ -192,18 +218,19 @@ async fn verify_network(
     client: &reqwest::Client,
     node: &str,
     expected: Hash,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let status: StatusResponse = client
-        .get(format!("{node}/v1/status"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    expected_genesis: Option<Hash>,
+) -> Result<Hash, Box<dyn std::error::Error>> {
+    let response = client.get(format!("{node}/v1/status")).send().await?;
+    let status: StatusResponse = decode_json_response(response).await?;
     if status.chain_id != expected {
         return Err("node belongs to a different Nexus Gold network".into());
     }
-    Ok(())
+    if let Some(expected_genesis) = expected_genesis {
+        if status.genesis_hash != expected_genesis {
+            return Err("node belongs to a different Nexus Gold genesis".into());
+        }
+    }
+    Ok(status.genesis_hash)
 }
 
 fn unlock(
@@ -217,28 +244,50 @@ async fn fetch_account(
     client: &reqwest::Client,
     node: &str,
     address: Address,
-) -> Result<AccountResponse, reqwest::Error> {
-    client
+) -> Result<AccountResponse, Box<dyn std::error::Error>> {
+    let response = client
         .get(format!("{node}/v1/accounts/{}", hex::encode(address.0)))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
+        .await?;
+    decode_json_response(response).await
+}
+
+async fn next_pending_aware_nonce(
+    client: &reqwest::Client,
+    node: &str,
+    address: Address,
+    confirmed_nonce: u64,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let response = client
+        .get(format!("{node}/v1/mempool?limit=200"))
+        .send()
+        .await?;
+    let mempool: MempoolResponse = decode_json_response(response).await?;
+    let mut next_nonce = confirmed_nonce;
+    let mut pending_nonces: Vec<u64> = mempool
+        .transactions
+        .into_iter()
+        .filter(|tx| tx.sender() == address)
+        .map(|tx| tx.nonce())
+        .collect();
+    pending_nonces.sort_unstable();
+    for nonce in pending_nonces {
+        if nonce == next_nonce {
+            next_nonce = next_nonce
+                .checked_add(1)
+                .ok_or("account nonce overflowed")?;
+        }
+    }
+    Ok(next_nonce)
 }
 
 async fn submit<T: serde::Serialize + ?Sized>(
     client: &reqwest::Client,
     url: String,
     value: &T,
-) -> Result<(), reqwest::Error> {
-    client
-        .post(url)
-        .json(value)
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(())
+) -> Result<(), Box<dyn std::error::Error>> {
+    let response = client.post(url).json(value).send().await?;
+    check_response(response).await
 }
 
 async fn submit_admin<T: serde::Serialize + ?Sized>(
@@ -246,18 +295,45 @@ async fn submit_admin<T: serde::Serialize + ?Sized>(
     url: String,
     value: &T,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let token =
-        Zeroizing::new(std::env::var("NEXUS_NODE_ADMIN_TOKEN").map_err(|_| {
-            "NEXUS_NODE_ADMIN_TOKEN must be set to use administrative node operations"
-        })?);
-    client
-        .post(url)
-        .bearer_auth(token.as_str())
-        .json(value)
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(())
+    let mut request = client.post(url).json(value);
+    match std::env::var("NEXUS_NODE_ADMIN_TOKEN") {
+        Ok(token) => {
+            let token = Zeroizing::new(token);
+            request = request.bearer_auth(token.as_str());
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let response = request.send().await?;
+    check_response(response).await
+}
+
+async fn check_response(response: reqwest::Response) -> Result<(), Box<dyn std::error::Error>> {
+    if response.status().is_success() {
+        return Ok(());
+    }
+    Err(read_response_error(response).await.into())
+}
+
+async fn read_response_error(response: reqwest::Response) -> String {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if let Ok(parsed) = serde_json::from_str::<ErrorBody>(&body) {
+        return format!("node rejected request ({status}): {}", parsed.error);
+    }
+    if body.is_empty() {
+        return format!("node rejected request ({status})");
+    }
+    format!("node rejected request ({status}): {body}")
+}
+
+async fn decode_json_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, Box<dyn std::error::Error>> {
+    if !response.status().is_success() {
+        return Err(read_response_error(response).await.into());
+    }
+    Ok(response.json().await?)
 }
 
 fn parse_address(value: &str) -> Result<Address, Box<dyn std::error::Error>> {

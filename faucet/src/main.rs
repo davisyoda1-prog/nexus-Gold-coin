@@ -20,7 +20,7 @@ use nexus_wallet::EncryptedWallet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{net::TcpListener, sync::Mutex};
-use tower::{limit::ConcurrencyLimitLayer, ServiceBuilder};
+use tower::{limit::GlobalConcurrencyLimitLayer, ServiceBuilder};
 use tower_http::timeout::TimeoutLayer;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -60,6 +60,8 @@ struct FaucetConfig {
     max_concurrent_requests: usize,
     #[serde(default)]
     trusted_proxy_ips: Vec<IpAddr>,
+    #[serde(default)]
+    expected_genesis_hash: Option<String>,
 }
 
 fn default_timeout() -> u64 {
@@ -109,6 +111,7 @@ struct Runtime {
 struct AppState {
     config: FaucetConfig,
     chain_id: Hash,
+    genesis_hash: Hash,
     faucet_address: Address,
     client: reqwest::Client,
     runtime: Arc<Mutex<Runtime>>,
@@ -117,6 +120,7 @@ struct AppState {
 #[derive(Deserialize)]
 struct NodeStatus {
     chain_id: Hash,
+    genesis_hash: Hash,
 }
 
 #[derive(Deserialize)]
@@ -189,11 +193,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if node_status.chain_id != chain_id {
         return Err("configured node belongs to a different Nexus Gold network".into());
     }
+    if let Some(expected) = config.expected_genesis_hash.as_deref() {
+        if node_status.genesis_hash != parse_hash(expected)? {
+            return Err("configured node has a different Nexus Gold genesis hash".into());
+        }
+    }
 
     let ledger = FaucetLedger::open(expand_home(&config.ledger_path)?, config.policy()?)?;
     let state = AppState {
         config: config.clone(),
         chain_id,
+        genesis_hash: node_status.genesis_hash,
         faucet_address: configured_address,
         client,
         runtime: Arc::new(Mutex::new(Runtime {
@@ -208,7 +218,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(
             ServiceBuilder::new()
-                .layer(ConcurrencyLimitLayer::new(config.max_concurrent_requests))
+                .layer(GlobalConcurrencyLimitLayer::new(
+                    config.max_concurrent_requests,
+                ))
                 .layer(TimeoutLayer::with_status_code(
                     StatusCode::REQUEST_TIMEOUT,
                     timeout,
@@ -260,11 +272,18 @@ async fn claim(
     let now = unix_time()?;
     let node = state.config.node_url.trim_end_matches('/');
     let mut runtime = state.runtime.lock().await;
+    reconcile_pending_payouts(
+        &state.client,
+        node,
+        state.faucet_address,
+        &mut runtime.ledger,
+    )
+    .await?;
     runtime.ledger.check(now, client_ip, recipient)?;
 
     let mempool: MempoolResponse = state
         .client
-        .get(format!("{node}/v1/mempool"))
+        .get(format!("{node}/v1/mempool?limit=200"))
         .send()
         .await?
         .error_for_status()?
@@ -304,6 +323,7 @@ async fn claim(
     let transaction = Transaction::signed_transfer(
         &runtime.signing_key,
         state.chain_id,
+        state.genesis_hash,
         recipient,
         state.config.claim_amount,
         state.config.transaction_fee,
@@ -316,18 +336,78 @@ async fn claim(
         recipient,
         amount: state.config.claim_amount,
         transaction_id,
+        delivered: false,
+        transaction: Some(transaction.clone()),
     })?;
-    state
+    let response = state
         .client
         .post(format!("{node}/v1/transactions"))
         .json(&transaction)
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    if !response.status().is_success() {
+        return Err(ApiError::unavailable(
+            "node did not accept the payout; retry later after reconciliation",
+        ));
+    }
+    runtime.ledger.mark_delivered(transaction_id)?;
     Ok(Json(ClaimResponse {
         transaction_id,
         amount: state.config.claim_amount,
     }))
+}
+
+async fn reconcile_pending_payouts(
+    client: &reqwest::Client,
+    node: &str,
+    faucet_address: Address,
+    ledger: &mut FaucetLedger,
+) -> Result<(), ApiError> {
+    let pending = ledger.pending_payouts();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let account: AccountResponse = client
+        .get(format!(
+            "{node}/v1/accounts/{}",
+            hex::encode(faucet_address.0)
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    for record in pending {
+        let Some(transaction) = record.transaction else {
+            continue;
+        };
+        if transaction.nonce() < account.next_nonce {
+            ledger.mark_delivered(record.transaction_id)?;
+            continue;
+        }
+        let response = client
+            .post(format!("{node}/v1/transactions"))
+            .json(&transaction)
+            .send()
+            .await?;
+        if response.status().is_success() {
+            ledger.mark_delivered(record.transaction_id)?;
+        } else {
+            return Err(ApiError::unavailable(
+                "previous faucet payout is still pending node delivery",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_hash(value: &str) -> Result<Hash, FaucetError> {
+    let bytes = hex::decode(value.strip_prefix("0x").unwrap_or(value))
+        .map_err(|error| FaucetError::Configuration(format!("invalid hash: {error}")))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| FaucetError::Configuration("hashes must contain 32 bytes".into()))?;
+    Ok(Hash(bytes))
 }
 
 fn parse_address(value: &str) -> Result<Address, FaucetError> {

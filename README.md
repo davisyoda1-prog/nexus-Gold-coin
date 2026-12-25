@@ -86,16 +86,20 @@ NXG uses eight decimal places. The example testnet has a maximum supply of
 21,000,000 NXG, a 50 NXG block reward, and a 5% treasury share. These parameters
 are experimental and testnet NXG has no represented monetary value.
 
-Install the x86_64 Linux testnet prerelease:
+Install a Linux testnet release bundle matching the current protocol version
+(for example `v0.2.0-testnet.1` once published) or build from source with
+`cargo build --locked --release -p nexus-node -p nexus-wallet -p nexus-faucet -p nexus-explorer -p nexus-miner`:
 
 ```shell
-curl -LO https://github.com/davisyoda1-prog/nexus-Gold-coin/releases/download/v0.1.0-testnet.1/nexus-gold-testnet-linux-x86_64.tar.gz
+curl -LO https://github.com/davisyoda1-prog/nexus-Gold-coin/releases/download/<release-tag>/nexus-gold-testnet-linux-x86_64.tar.gz
+sha256sum -c nexus-gold-testnet-linux-x86_64.tar.gz.sha256
 mkdir -p ~/nexus-gold-installer
 tar -xzf nexus-gold-testnet-linux-x86_64.tar.gz -C ~/nexus-gold-installer
-cd ~/nexus-gold-installer/nexus-gold-x86_64
+cd ~/nexus-gold-installer/nexus-gold-testnet-linux-x86_64
 ./install.sh
 source ~/.bashrc
 export NEXUS_NODE_ADMIN_TOKEN="$(cat "$HOME/nexus-gold/admin-token")"
+# Replace the placeholder owner and faucet addresses in ~/nexus-gold/nexus-node.json first
 nexus-node --config "$HOME/nexus-gold/nexus-node.json"
 ```
 

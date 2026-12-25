@@ -17,6 +17,8 @@ use thiserror::Error;
 const HASH_DOMAIN: &[u8] = b"nexus-l1:v2";
 const ADDRESS_DOMAIN: &[u8] = b"nexus-l1:hybrid-address:v1";
 const TRANSACTION_DOMAIN: &[u8] = b"nexus-l1:transaction:v2";
+const TRANSFER_KIND_TAG: &[u8] = b"transfer\0";
+const PUBLISH_JOB_KIND_TAG: &[u8] = b"publish-job\0";
 const WORK_DOMAIN: &[u8] = b"nexus-l1:useful-work:v2";
 
 pub const COIN_SYMBOL: &str = "NXG";
@@ -129,6 +131,7 @@ pub struct ChainConfig {
     /// Share of block issuance paid to the public treasury, in basis points.
     pub treasury_share_bps: u16,
     pub treasury_address: Address,
+    pub max_reorg_depth: Height,
 }
 
 /// Initial account balances and consensus parameters.
@@ -159,6 +162,7 @@ impl Job {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Transfer {
     pub chain_id: Hash,
+    pub genesis_hash: Hash,
     pub sender: Address,
     pub nonce: Nonce,
     pub recipient: Address,
@@ -170,6 +174,7 @@ pub struct Transfer {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PublishJob {
     pub chain_id: Hash,
+    pub genesis_hash: Hash,
     pub sender: Address,
     pub nonce: Nonce,
     pub job: Job,
@@ -194,6 +199,7 @@ impl Transaction {
     pub fn signed_transfer(
         key: &HybridSigningKey,
         chain_id: Hash,
+        genesis_hash: Hash,
         recipient: Address,
         amount: Amount,
         fee: Amount,
@@ -201,19 +207,21 @@ impl Transaction {
     ) -> Result<Self, ChainError> {
         let payload = Transfer {
             chain_id,
+            genesis_hash,
             sender: key.into(),
             nonce,
             recipient,
             amount,
             fee,
         };
-        let signature = key.sign(&signing_bytes(&payload)?);
+        let signature = key.sign(&signing_bytes(TRANSFER_KIND_TAG, &payload)?);
         Ok(Self::Transfer { payload, signature })
     }
 
     pub fn signed_job(
         key: &HybridSigningKey,
         chain_id: Hash,
+        genesis_hash: Hash,
         job: Job,
         bounty: Amount,
         fee: Amount,
@@ -221,13 +229,14 @@ impl Transaction {
     ) -> Result<Self, ChainError> {
         let payload = PublishJob {
             chain_id,
+            genesis_hash,
             sender: key.into(),
             nonce,
             job,
             bounty,
             fee,
         };
-        let signature = key.sign(&signing_bytes(&payload)?);
+        let signature = key.sign(&signing_bytes(PUBLISH_JOB_KIND_TAG, &payload)?);
         Ok(Self::PublishJob { payload, signature })
     }
 
@@ -258,8 +267,12 @@ impl Transaction {
 
     fn verify_signature(&self) -> Result<(), ChainError> {
         let (payload, signature) = match self {
-            Self::Transfer { payload, signature } => (signing_bytes(payload)?, signature),
-            Self::PublishJob { payload, signature } => (signing_bytes(payload)?, signature),
+            Self::Transfer { payload, signature } => {
+                (signing_bytes(TRANSFER_KIND_TAG, payload)?, signature)
+            }
+            Self::PublishJob { payload, signature } => {
+                (signing_bytes(PUBLISH_JOB_KIND_TAG, payload)?, signature)
+            }
         };
         if signature.public_key.address() != self.sender() {
             return Err(ChainError::InvalidSignature);
@@ -296,15 +309,19 @@ pub struct WorkClaim {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkContext {
     pub chain_id: Hash,
+    pub genesis_hash: Hash,
+    pub parent: Hash,
     pub job_id: Hash,
     pub miner: Address,
 }
 
 impl WorkContext {
     pub fn associated_data(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(WORK_DOMAIN.len() + 96);
+        let mut bytes = Vec::with_capacity(WORK_DOMAIN.len() + 160);
         bytes.extend_from_slice(WORK_DOMAIN);
         bytes.extend_from_slice(&self.chain_id.0);
+        bytes.extend_from_slice(&self.genesis_hash.0);
+        bytes.extend_from_slice(&self.parent.0);
         bytes.extend_from_slice(&self.job_id.0);
         bytes.extend_from_slice(&self.miner.0);
         bytes
@@ -314,6 +331,10 @@ impl WorkContext {
 /// Pluggable verification boundary used by consensus.
 pub trait UsefulWorkVerifier {
     type Error: std::error::Error + Send + Sync + 'static;
+
+    fn validate_job(&self, _job: &Job) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     fn verify(&self, job: &Job, claim: &WorkClaim, context: WorkContext)
         -> Result<(), Self::Error>;
@@ -336,12 +357,21 @@ pub enum NexusProofError {
     Decode(#[from] postcard::Error),
     #[error("the job program is not a valid Nexus RISC-V ELF: {0}")]
     Program(#[from] nexus_core::nvm::VMError),
+    #[error("the proof memory layout is invalid: {0}")]
+    MemoryLayout(#[from] nexus_core::nvm::ViewError),
     #[error("the Nexus proof is invalid: {0}")]
     Verification(#[from] nexus_core::stwo::VerificationError),
+    #[error("proof verification aborted unexpectedly")]
+    VerificationPanic,
 }
 
 impl UsefulWorkVerifier for NexusProofVerifier {
     type Error = NexusProofError;
+
+    fn validate_job(&self, job: &Job) -> Result<(), Self::Error> {
+        nexus_core::nvm::ElfFile::from_bytes(&job.program)?;
+        Ok(())
+    }
 
     fn verify(
         &self,
@@ -351,16 +381,23 @@ impl UsefulWorkVerifier for NexusProofVerifier {
     ) -> Result<(), Self::Error> {
         let proof: NexusWorkProof = postcard::from_bytes(&claim.proof)?;
         let elf = nexus_core::nvm::ElfFile::from_bytes(&job.program)?;
-        let view = nexus_core::nvm::view_from_expected(
+        let view = nexus_core::nvm::try_view_from_expected(
             &proof.memory_layout,
             &job.public_input,
             job.exit_code,
             &claim.public_output,
             &elf,
             &context.associated_data(),
-        );
-        nexus_core::stwo::verify(proof.proof, &view)?;
-        Ok(())
+        )?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nexus_core::stwo::verify(proof.proof, &view)
+        })) {
+            Ok(result) => {
+                result?;
+                Ok(())
+            }
+            Err(_) => Err(NexusProofError::VerificationPanic),
+        }
     }
 }
 
@@ -430,12 +467,14 @@ struct State {
 }
 
 /// An in-memory canonical chain with deterministic state transitions.
+#[derive(Clone)]
 pub struct Chain<V> {
     genesis: Genesis,
     verifier: V,
     blocks: Vec<Block>,
     state: State,
     genesis_hash: Hash,
+    tip_hash: Hash,
 }
 
 impl<V: UsefulWorkVerifier> Chain<V> {
@@ -446,6 +485,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         if genesis.config.treasury_share_bps > 10_000 {
             return Err(ChainError::InvalidGenesis(
                 "treasury share cannot exceed 100%",
+            ));
+        }
+        if genesis.config.max_reorg_depth == 0 {
+            return Err(ChainError::InvalidGenesis(
+                "max reorg depth must be positive",
             ));
         }
         let total_supply = genesis.allocations.values().try_fold(0_u64, |sum, value| {
@@ -468,6 +512,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             blocks: Vec::new(),
             state,
             genesis_hash,
+            tip_hash: genesis_hash,
         })
     }
 
@@ -476,12 +521,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     }
 
     pub fn tip(&self) -> Hash {
-        self.blocks
-            .last()
-            .map(Block::hash)
-            .transpose()
-            .expect("validated blocks always serialize")
-            .unwrap_or(self.genesis_hash)
+        self.tip_hash
     }
 
     pub fn balance(&self, address: Address) -> Amount {
@@ -502,6 +542,24 @@ impl<V: UsefulWorkVerifier> Chain<V> {
 
     pub fn genesis_hash(&self) -> Hash {
         self.genesis_hash
+    }
+
+    pub fn max_reorg_depth(&self) -> Height {
+        self.genesis.config.max_reorg_depth
+    }
+
+    pub fn work_context(&self, job_id: Hash, miner: Address) -> WorkContext {
+        WorkContext {
+            chain_id: self.genesis.config.chain_id,
+            genesis_hash: self.genesis_hash,
+            parent: self.tip_hash,
+            job_id,
+            miner,
+        }
+    }
+
+    pub fn verifier(&self) -> &V {
+        &self.verifier
     }
 
     pub fn pending_job(&self, id: Hash) -> Option<&Job> {
@@ -526,8 +584,76 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     }
 
     pub fn validate_transaction(&self, transaction: &Transaction) -> Result<(), ChainError> {
-        let mut next = self.state.clone();
-        apply_transaction(&self.genesis.config, &mut next, transaction)
+        let sender = transaction.sender();
+        self.validate_transaction_with_state(
+            transaction,
+            self.next_nonce(sender),
+            self.balance(sender),
+        )
+    }
+
+    pub fn validate_transaction_with_state(
+        &self,
+        transaction: &Transaction,
+        expected_nonce: Nonce,
+        available: Amount,
+    ) -> Result<(), ChainError> {
+        transaction.verify_signature()?;
+        let (transaction_chain, transaction_genesis) = match transaction {
+            Transaction::Transfer { payload, .. } => (payload.chain_id, payload.genesis_hash),
+            Transaction::PublishJob { payload, .. } => (payload.chain_id, payload.genesis_hash),
+        };
+        if transaction_chain != self.genesis.config.chain_id {
+            return Err(ChainError::InvalidChainId);
+        }
+        if transaction_genesis != self.genesis_hash {
+            return Err(ChainError::InvalidGenesisHash);
+        }
+        if transaction.nonce() != expected_nonce {
+            return Err(ChainError::InvalidNonce {
+                expected: expected_nonce,
+                actual: transaction.nonce(),
+            });
+        }
+        expected_nonce
+            .checked_add(1)
+            .ok_or(ChainError::AmountOverflow)?;
+        let required = match transaction {
+            Transaction::Transfer { payload, .. } => {
+                if payload.amount == 0 && payload.fee == 0 {
+                    return Err(ChainError::ZeroValueTransfer);
+                }
+                payload
+                    .amount
+                    .checked_add(payload.fee)
+                    .ok_or(ChainError::AmountOverflow)?
+            }
+            Transaction::PublishJob { payload, .. } => {
+                if payload.job.program.is_empty() {
+                    return Err(ChainError::EmptyProgram);
+                }
+                self.verifier
+                    .validate_job(&payload.job)
+                    .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
+                if payload.bounty < self.genesis.config.minimum_job_bounty {
+                    return Err(ChainError::BountyTooSmall {
+                        minimum: self.genesis.config.minimum_job_bounty,
+                        actual: payload.bounty,
+                    });
+                }
+                payload
+                    .bounty
+                    .checked_add(payload.fee)
+                    .ok_or(ChainError::AmountOverflow)?
+            }
+        };
+        if available < required {
+            return Err(ChainError::InsufficientBalance {
+                available,
+                required,
+            });
+        }
+        Ok(())
     }
 
     pub fn mine_block(
@@ -549,6 +675,19 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     }
 
     pub fn add_block(&mut self, block: Block) -> Result<Hash, ChainError> {
+        self.apply_block_internal(block, true)
+    }
+
+    /// Replays an already-verified canonical block prefix without repeating proof verification.
+    fn apply_trusted_block(&mut self, block: Block) -> Result<Hash, ChainError> {
+        self.apply_block_internal(block, false)
+    }
+
+    fn apply_block_internal(
+        &mut self,
+        block: Block,
+        verify_proofs: bool,
+    ) -> Result<Hash, ChainError> {
         self.validate_header(&block)?;
         let mut next = self.state.clone();
         let mut fees = 0_u64;
@@ -556,7 +695,14 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             fees = fees
                 .checked_add(transaction.fee())
                 .ok_or(ChainError::AmountOverflow)?;
-            apply_transaction(&self.genesis.config, &mut next, transaction)?;
+            apply_transaction(
+                &self.genesis.config,
+                self.genesis_hash,
+                &self.verifier,
+                &mut next,
+                transaction,
+                verify_proofs,
+            )?;
         }
         let available_jobs: BTreeSet<Hash> = next.pending_jobs.keys().copied().collect();
 
@@ -576,14 +722,18 @@ impl<V: UsefulWorkVerifier> Chain<V> {
                 .pending_jobs
                 .remove(&claim.job_id)
                 .ok_or(ChainError::JobUnavailable(claim.job_id))?;
-            let context = WorkContext {
-                chain_id: self.genesis.config.chain_id,
-                job_id: claim.job_id,
-                miner: block.miner,
-            };
-            self.verifier
-                .verify(&pending.job, claim, context)
-                .map_err(|error| ChainError::InvalidUsefulWork(error.to_string()))?;
+            if verify_proofs {
+                let context = WorkContext {
+                    chain_id: self.genesis.config.chain_id,
+                    genesis_hash: self.genesis_hash,
+                    parent: block.parent,
+                    job_id: claim.job_id,
+                    miner: block.miner,
+                };
+                self.verifier
+                    .verify(&pending.job, claim, context)
+                    .map_err(|error| ChainError::InvalidUsefulWork(error.to_string()))?;
+            }
             next.completed_jobs.insert(claim.job_id);
             bounties = bounties
                 .checked_add(pending.bounty)
@@ -619,6 +769,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
 
         let hash = block.hash()?;
         self.state = next;
+        self.tip_hash = hash;
         self.blocks.push(block);
         Ok(hash)
     }
@@ -631,25 +782,59 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     where
         V: Clone,
     {
-        let mut candidate = Self::new(self.genesis.clone(), self.verifier.clone())?;
-        for block in blocks {
-            candidate.add_block(block)?;
-        }
-        if candidate.height() <= self.height() {
-            return Ok(None);
-        }
         let common_height = self
             .blocks
             .iter()
-            .zip(candidate.blocks.iter())
+            .zip(blocks.iter())
             .take_while(|(current, proposed)| current == proposed)
-            .count() as Height;
+            .count();
+        let suffix = blocks.into_iter().skip(common_height).collect();
+        self.validate_candidate_suffix(common_height as Height, suffix, max_reorg_depth)
+    }
+
+    pub fn validate_candidate_suffix(
+        &self,
+        common_height: Height,
+        suffix: Vec<Block>,
+        max_reorg_depth: Height,
+    ) -> Result<Option<Self>, ChainError>
+    where
+        V: Clone,
+    {
+        let common_len = usize::try_from(common_height).map_err(|_| ChainError::InvalidHeight {
+            expected: self.height(),
+            actual: common_height,
+        })?;
+        if common_len > self.blocks.len() {
+            return Err(ChainError::InvalidHeight {
+                expected: self.height(),
+                actual: common_height,
+            });
+        }
         let reorg_depth = self.height() - common_height;
         if reorg_depth > max_reorg_depth {
             return Err(ChainError::ReorgTooDeep {
                 maximum: max_reorg_depth,
                 actual: reorg_depth,
             });
+        }
+        let proposed_height = common_height
+            .checked_add(suffix.len() as Height)
+            .ok_or(ChainError::AmountOverflow)?;
+        if proposed_height <= self.height() {
+            return Ok(None);
+        }
+        let mut candidate = if common_len == self.blocks.len() {
+            self.clone()
+        } else {
+            let mut prefix = Self::new(self.genesis.clone(), self.verifier.clone())?;
+            for block in &self.blocks[..common_len] {
+                prefix.apply_trusted_block(block.clone())?;
+            }
+            prefix
+        };
+        for block in suffix {
+            candidate.add_block(block)?;
         }
         Ok(Some(candidate))
     }
@@ -670,6 +855,9 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         {
             return Err(ChainError::InvalidCommitment);
         }
+        if block.timestamp == u64::MAX {
+            return Err(ChainError::InvalidTimestamp);
+        }
         if let Some(parent) = self.blocks.last() {
             if block.timestamp <= parent.timestamp {
                 return Err(ChainError::InvalidTimestamp);
@@ -679,18 +867,26 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     }
 }
 
-fn apply_transaction(
+fn apply_transaction<V: UsefulWorkVerifier>(
     config: &ChainConfig,
+    genesis_hash: Hash,
+    verifier: &V,
     state: &mut State,
     transaction: &Transaction,
+    verify_jobs: bool,
 ) -> Result<(), ChainError> {
-    transaction.verify_signature()?;
-    let transaction_chain = match transaction {
-        Transaction::Transfer { payload, .. } => payload.chain_id,
-        Transaction::PublishJob { payload, .. } => payload.chain_id,
+    if verify_jobs {
+        transaction.verify_signature()?;
+    }
+    let (transaction_chain, transaction_genesis) = match transaction {
+        Transaction::Transfer { payload, .. } => (payload.chain_id, payload.genesis_hash),
+        Transaction::PublishJob { payload, .. } => (payload.chain_id, payload.genesis_hash),
     };
     if transaction_chain != config.chain_id {
         return Err(ChainError::InvalidChainId);
+    }
+    if transaction_genesis != genesis_hash {
+        return Err(ChainError::InvalidGenesisHash);
     }
     let sender = transaction.sender();
     let expected_nonce = state.nonces.get(&sender).copied().unwrap_or(0);
@@ -703,6 +899,9 @@ fn apply_transaction(
 
     match transaction {
         Transaction::Transfer { payload, .. } => {
+            if payload.amount == 0 && payload.fee == 0 {
+                return Err(ChainError::ZeroValueTransfer);
+            }
             let debit_amount = payload
                 .amount
                 .checked_add(payload.fee)
@@ -713,6 +912,11 @@ fn apply_transaction(
         Transaction::PublishJob { payload, .. } => {
             if payload.job.program.is_empty() {
                 return Err(ChainError::EmptyProgram);
+            }
+            if verify_jobs {
+                verifier
+                    .validate_job(&payload.job)
+                    .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
             }
             if payload.bounty < config.minimum_job_bounty {
                 return Err(ChainError::BountyTooSmall {
@@ -768,8 +972,10 @@ fn credit(state: &mut State, address: Address, amount: Amount) -> Result<(), Cha
     Ok(())
 }
 
-fn signing_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, ChainError> {
-    let mut bytes = TRANSACTION_DOMAIN.to_vec();
+fn signing_bytes<T: Serialize>(kind: &[u8], value: &T) -> Result<Vec<u8>, ChainError> {
+    let mut bytes = Vec::with_capacity(TRANSACTION_DOMAIN.len() + kind.len());
+    bytes.extend_from_slice(TRANSACTION_DOMAIN);
+    bytes.extend_from_slice(kind);
     bytes.extend(postcard::to_stdvec(value)?);
     Ok(bytes)
 }
@@ -799,14 +1005,20 @@ pub enum ChainError {
     InvalidSignature,
     #[error("transaction is signed for a different chain")]
     InvalidChainId,
+    #[error("transaction is signed for a different genesis")]
+    InvalidGenesisHash,
     #[error("invalid nonce: expected {expected}, received {actual}")]
     InvalidNonce { expected: Nonce, actual: Nonce },
+    #[error("zero-amount transfer with zero fee is rejected")]
+    ZeroValueTransfer,
     #[error("insufficient balance: {available} available, {required} required")]
     InsufficientBalance { available: Amount, required: Amount },
     #[error("job bounty {actual} is below the minimum {minimum}")]
     BountyTooSmall { minimum: Amount, actual: Amount },
     #[error("a useful-work job must contain a program")]
     EmptyProgram,
+    #[error("useful-work job program is invalid: {0}")]
+    InvalidJobProgram(String),
     #[error("invalid block height: expected {expected}, received {actual}")]
     InvalidHeight { expected: Height, actual: Height },
     #[error("block does not extend the canonical tip")]
@@ -869,6 +1081,7 @@ mod tests {
                 minimum_job_bounty: 10,
                 treasury_share_bps: 500,
                 treasury_address: Address::from(&key(9)),
+                max_reorg_depth: 64,
             },
             allocations: BTreeMap::from([(owner, 500)]),
         }
@@ -882,10 +1095,19 @@ mod tests {
         }
     }
 
-    fn claim_for(job_id: Hash, job: &Job, miner: Address, chain_id: Hash) -> WorkClaim {
+    fn claim_for(
+        job_id: Hash,
+        job: &Job,
+        miner: Address,
+        chain_id: Hash,
+        genesis_hash: Hash,
+        parent: Hash,
+    ) -> WorkClaim {
         let public_output = b"output".to_vec();
         let context = WorkContext {
             chain_id,
+            genesis_hash,
+            parent,
             job_id,
             miner,
         };
@@ -909,13 +1131,21 @@ mod tests {
         let transaction = Transaction::signed_job(
             owner,
             chain.chain_id(),
+            chain.genesis_hash(),
             posted.clone(),
             10,
             0,
             chain.next_nonce(owner.into()),
         )
         .unwrap();
-        let claim = claim_for(transaction.id().unwrap(), &posted, miner, chain.chain_id());
+        let claim = claim_for(
+            transaction.id().unwrap(),
+            &posted,
+            miner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            chain.tip(),
+        );
         chain
             .mine_block(timestamp, miner, vec![transaction], vec![claim])
             .unwrap();
@@ -927,12 +1157,26 @@ mod tests {
         let miner = Address::from(&key(2));
         let mut chain = Chain::new(genesis((&owner).into()), MockVerifier).unwrap();
         let primary_job = job();
-        let publish =
-            Transaction::signed_job(&owner, chain.chain_id(), primary_job.clone(), 25, 3, 0)
-                .unwrap();
+        let publish = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            primary_job.clone(),
+            25,
+            3,
+            0,
+        )
+        .unwrap();
         let job_id = publish.id().unwrap();
 
-        let claim = claim_for(job_id, &primary_job, miner, chain.genesis.config.chain_id);
+        let claim = claim_for(
+            job_id,
+            &primary_job,
+            miner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            chain.tip(),
+        );
         chain
             .mine_block(1, miner, vec![publish], vec![claim])
             .unwrap();
@@ -949,8 +1193,16 @@ mod tests {
         let owner = key(4);
         let miner = Address::from(&key(5));
         let mut chain = Chain::new(genesis((&owner).into()), MockVerifier).unwrap();
-        let mut publish =
-            Transaction::signed_job(&owner, chain.chain_id(), job(), 10, 0, 0).unwrap();
+        let mut publish = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            job(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
         if let Transaction::PublishJob { signature, .. } = &mut publish {
             signature.ed25519[0] ^= 1;
         }
@@ -959,8 +1211,16 @@ mod tests {
             Err(ChainError::InvalidSignature)
         ));
 
-        let mut publish =
-            Transaction::signed_job(&owner, chain.chain_id(), job(), 10, 0, 0).unwrap();
+        let mut publish = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            job(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
         if let Transaction::PublishJob { signature, .. } = &mut publish {
             signature.ml_dsa_65[0] ^= 1;
         }
@@ -979,8 +1239,16 @@ mod tests {
         ));
 
         let posted = job();
-        let tx =
-            Transaction::signed_job(&owner, chain.chain_id(), posted.clone(), 10, 0, 0).unwrap();
+        let tx = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            posted.clone(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
         let job_id = tx.id().unwrap();
         let bad_claim = WorkClaim {
             job_id,
@@ -992,7 +1260,14 @@ mod tests {
             Err(ChainError::InvalidUsefulWork(_))
         ));
 
-        let valid = claim_for(job_id, &posted, miner, chain.genesis.config.chain_id);
+        let valid = claim_for(
+            job_id,
+            &posted,
+            miner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            chain.tip(),
+        );
         chain
             .mine_block(1, miner, vec![tx], vec![valid.clone()])
             .unwrap();
@@ -1027,8 +1302,16 @@ mod tests {
         let recipient = Address::from(&key(7));
         let mut chain = Chain::new(genesis((&owner).into()), MockVerifier).unwrap();
 
-        let wrong_chain =
-            Transaction::signed_transfer(&owner, Hash([0; 32]), recipient, 1, 0, 0).unwrap();
+        let wrong_chain = Transaction::signed_transfer(
+            &owner,
+            Hash([0; 32]),
+            chain.genesis_hash(),
+            recipient,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
         let fake_claim = WorkClaim {
             job_id: Hash([0; 32]),
             public_output: vec![],
@@ -1037,6 +1320,36 @@ mod tests {
         assert!(matches!(
             chain.mine_block(1, recipient, vec![wrong_chain], vec![fake_claim]),
             Err(ChainError::InvalidChainId)
+        ));
+
+        let wrong_genesis = Transaction::signed_transfer(
+            &owner,
+            chain.chain_id(),
+            Hash([9; 32]),
+            recipient,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.validate_transaction(&wrong_genesis),
+            Err(ChainError::InvalidGenesisHash)
+        ));
+
+        let zero_transfer = Transaction::signed_transfer(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            recipient,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.validate_transaction(&zero_transfer),
+            Err(ChainError::ZeroValueTransfer)
         ));
 
         let fake_claim = WorkClaim {
@@ -1049,7 +1362,16 @@ mod tests {
             Err(ChainError::InvalidWorkCount(2))
         ));
 
-        let low_bounty = Transaction::signed_job(&owner, chain.chain_id(), job(), 9, 0, 0).unwrap();
+        let low_bounty = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            job(),
+            9,
+            0,
+            0,
+        )
+        .unwrap();
         let fake_claim = WorkClaim {
             job_id: Hash([1; 32]),
             public_output: vec![],
@@ -1060,8 +1382,16 @@ mod tests {
             Err(ChainError::BountyTooSmall { .. })
         ));
 
-        let transfer =
-            Transaction::signed_transfer(&owner, chain.chain_id(), recipient, 600, 0, 0).unwrap();
+        let transfer = Transaction::signed_transfer(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            recipient,
+            600,
+            0,
+            0,
+        )
+        .unwrap();
         let fake_claim = WorkClaim {
             job_id: Hash([2; 32]),
             public_output: vec![],
@@ -1072,6 +1402,29 @@ mod tests {
             Err(ChainError::InsufficientBalance { .. })
         ));
 
+        let max_ts_tx = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            job(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        let max_ts_claim = claim_for(
+            max_ts_tx.id().unwrap(),
+            &job(),
+            recipient,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            chain.tip(),
+        );
+        assert!(matches!(
+            chain.mine_block(u64::MAX, recipient, vec![max_ts_tx], vec![max_ts_claim]),
+            Err(ChainError::InvalidTimestamp)
+        ));
+
         let over_cap = Genesis {
             config: ChainConfig {
                 chain_id: hash_bytes(b"bad"),
@@ -1080,6 +1433,7 @@ mod tests {
                 minimum_job_bounty: 1,
                 treasury_share_bps: 500,
                 treasury_address: recipient,
+                max_reorg_depth: 64,
             },
             allocations: BTreeMap::from([((&owner).into(), 11)]),
         };
@@ -1087,6 +1441,93 @@ mod tests {
             Chain::new(over_cap, MockVerifier),
             Err(ChainError::SupplyCapExceeded)
         ));
+    }
+
+    #[test]
+    fn verifies_real_stwo_proof_and_rejects_context_or_statement_tampering() {
+        let owner = key(10);
+        let miner_key = key(11);
+        let miner = Address::from(&miner_key);
+        let mut chain = Chain::new(genesis((&owner).into()), NexusProofVerifier).unwrap();
+
+        let bad_elf_tx = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            job(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.validate_transaction(&bad_elf_tx),
+            Err(ChainError::InvalidJobProgram(_))
+        ));
+
+        let elf_bytes = include_bytes!("../../vm/test/fib_10.elf").to_vec();
+        let real_job = Job {
+            program: elf_bytes.clone(),
+            public_input: Vec::new(),
+            exit_code: 0,
+        };
+        let publish = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            real_job.clone(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        chain.validate_transaction(&publish).unwrap();
+        let job_id = publish.id().unwrap();
+        let context = chain.work_context(job_id, miner);
+        let elf = nexus_core::nvm::ElfFile::from_bytes(&elf_bytes).unwrap();
+        let (view, trace) =
+            nexus_core::nvm::k_trace(elf, &context.associated_data(), &[], &[], 1).unwrap();
+        let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
+        let encoded = postcard::to_stdvec(&NexusWorkProof {
+            proof,
+            memory_layout: trace.memory_layout,
+        })
+        .unwrap();
+        let claim = WorkClaim {
+            job_id,
+            public_output: view.view_public_output().unwrap_or_default(),
+            proof: encoded,
+        };
+
+        // Tampering with miner, parent, output, or exit code must fail verification.
+        let mut wrong_miner = context;
+        wrong_miner.miner = Address::from(&owner);
+        assert!(NexusProofVerifier
+            .verify(&real_job, &claim, wrong_miner)
+            .is_err());
+
+        let mut wrong_parent = context;
+        wrong_parent.parent = Hash([0xff; 32]);
+        assert!(NexusProofVerifier
+            .verify(&real_job, &claim, wrong_parent)
+            .is_err());
+
+        let mut wrong_output = claim.clone();
+        wrong_output.public_output = vec![1, 2, 3, 4];
+        assert!(NexusProofVerifier
+            .verify(&real_job, &wrong_output, context)
+            .is_err());
+
+        let mut wrong_exit = real_job.clone();
+        wrong_exit.exit_code = 1;
+        assert!(NexusProofVerifier
+            .verify(&wrong_exit, &claim, context)
+            .is_err());
+
+        chain
+            .mine_block(1, miner, vec![publish], vec![claim])
+            .unwrap();
+        assert_eq!(chain.height(), 1);
     }
 
     #[test]
