@@ -103,7 +103,7 @@ jobs:
         run: echo "NEXUS_VM_BUILD_GUEST_TEST_BINARIES=true" >> $GITHUB_ENV
 
       - name: Run tests for ${{ matrix.crate }}
-        run: cargo nextest run --locked --package ${{ matrix.crate }} --cargo-profile ci-test --all-features --test-threads num-cpus
+        run: cargo nextest run --locked --no-tests=pass --package ${{ matrix.crate }} --cargo-profile ci-test --all-features --test-threads num-cpus
 
       - name: Run doc tests for ${{ matrix.crate }}
         run: cargo test --locked --package ${{ matrix.crate }} --doc

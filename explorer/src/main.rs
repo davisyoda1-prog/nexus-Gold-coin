@@ -310,3 +310,28 @@ impl IntoResponse for ApiError {
         response
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_hex_addresses_and_sets_csp_headers() {
+        assert!(validate_address(&"ab".repeat(32)).is_ok());
+        assert!(validate_address(&format!("0x{}", "cd".repeat(32))).is_ok());
+        assert!(validate_address("short").is_err());
+        assert!(validate_address(&"zz".repeat(32)).is_err());
+
+        let response = static_response("text/html; charset=utf-8", "<h1>ok</h1>");
+        assert!(response
+            .headers()
+            .contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+    }
+}

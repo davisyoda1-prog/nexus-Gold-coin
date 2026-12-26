@@ -393,3 +393,51 @@ enum MinerError {
     #[error("chain proof validation failed: {0}")]
     ChainProof(#[from] nexus_chain::NexusProofError),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversized_jobs_and_defers_failures() {
+        let mut miner = Miner {
+            config: MinerConfig {
+                node_url: "http://127.0.0.1:8080".into(),
+                network_name: "test".into(),
+                wallet_path: "unused".into(),
+                private_input_dir: "unused".into(),
+                admin_token_env: "NEXUS_NODE_ADMIN_TOKEN".into(),
+                poll_interval_seconds: 15,
+                failed_job_retry_seconds: 300,
+                request_timeout_seconds: 60,
+                max_program_bytes: 4,
+                max_public_input_bytes: 4,
+                max_private_input_bytes: 4,
+                expected_genesis_hash: None,
+            },
+            client: Client::new(),
+            node_url: "http://127.0.0.1:8080".into(),
+            chain_id: Hash([1; 32]),
+            genesis_hash: Hash([2; 32]),
+            miner_address: nexus_chain::Address([3; 32]),
+            admin_token: "0123456789abcdef0123456789abcdef".into(),
+            failures: BTreeMap::new(),
+        };
+        let oversized = PendingJobInfo {
+            id: Hash([9; 32]),
+            owner: nexus_chain::Address([4; 32]),
+            job: nexus_chain::Job {
+                program: vec![1, 2, 3, 4, 5],
+                public_input: vec![],
+                exit_code: 0,
+            },
+            bounty: 10,
+        };
+        assert!(matches!(
+            miner.validate_job_size(&oversized),
+            Err(MinerError::Job(_))
+        ));
+        miner.defer(oversized.id);
+        assert!(miner.failures.contains_key(&oversized.id));
+    }
+}
