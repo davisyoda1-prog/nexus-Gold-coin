@@ -192,6 +192,12 @@ the explorer forwards the real client IP to the faucet). The explorer uses
 compact node responses, enforces response limits, applies a restrictive Content
 Security Policy, and never receives the node administrative token.
 
+A static public landing page and read-only explorer console for GitHub Pages is
+also included under [website/](./website) and deployed via
+[Deploy GitHub Pages](./.github/workflows/pages.yml). It contains no secrets or
+credentials and connects only to a user-specified HTTPS explorer endpoint (or
+local loopback `http://127.0.0.1:8081`).
+
 Create a separate hybrid miner wallet and start useful-work automation:
 
 ```shell
