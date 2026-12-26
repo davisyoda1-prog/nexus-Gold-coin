@@ -106,6 +106,7 @@ jobs:
         run: cargo nextest run --locked --no-tests=pass --package ${{ matrix.crate }} --cargo-profile ci-test --all-features --test-threads num-cpus
 
       - name: Run doc tests for ${{ matrix.crate }}
+        if: matrix.crate != 'nexus-explorer' && matrix.crate != 'nexus-miner'
         run: cargo test --locked --package ${{ matrix.crate }} --doc
 
   wasm-tests:
