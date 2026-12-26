@@ -25,7 +25,7 @@ impl PrecompilePath {
             .collect::<Vec<_>>()
             .join("::");
 
-        syn::parse_str(&format!("::{}", path)).unwrap()
+        syn::parse_str(&format!("::{path}")).unwrap()
     }
 
     pub(crate) fn as_syn_path(&self) -> Path {
@@ -100,10 +100,10 @@ impl Display for PrecompilePath {
             .join("::");
         let rename = self.rename.as_ref();
 
-        write!(f, "::{}", path)?;
+        write!(f, "::{path}")?;
 
         if let Some(rename) = rename {
-            write!(f, " as {}", rename)?;
+            write!(f, " as {rename}")?;
         }
 
         Ok(())

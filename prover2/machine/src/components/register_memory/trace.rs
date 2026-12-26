@@ -311,10 +311,7 @@ fn generate_prev_access(
     let curr_value = u32::from_le_bytes(reg_value);
     assert!(
         reg_addr != 0 || curr_value == 0,
-        "writing non-zero to X0, reg_idx: {}, cur_value: {}, row_idx: {}",
-        reg_addr,
-        curr_value,
-        row_idx
+        "writing non-zero to X0, reg_idx: {reg_addr}, cur_value: {curr_value}, row_idx: {row_idx}"
     );
     let AccessResult {
         prev_timestamp,

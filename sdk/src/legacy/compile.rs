@@ -120,7 +120,7 @@ impl CompileOpts {
         };
 
         let linker_path =
-            PathBuf::from_str(&format!("/tmp/nexus-guest-linkers/{}.ld", prover)).unwrap();
+            PathBuf::from_str(&format!("/tmp/nexus-guest-linkers/{prover}.ld")).unwrap();
 
         if let Some(parent) = linker_path.parent() {
             fs::create_dir_all(parent)?;
@@ -163,7 +163,7 @@ impl CompileOpts {
 
         if self.unique {
             let uuid = Uuid::new_v4();
-            dest = format!("{}-{}", dest, uuid);
+            dest = format!("{dest}-{uuid}");
         }
 
         let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_err| "cargo".into());
@@ -191,8 +191,7 @@ impl CompileOpts {
             return Err(BuildError::CompilerError);
         }
 
-        let elf_path =
-            PathBuf::from_str(&format!("{}/{}/{}/{}", dest, target, profile, prog)).unwrap();
+        let elf_path = PathBuf::from_str(&format!("{dest}/{target}/{profile}/{prog}")).unwrap();
 
         Ok(elf_path)
     }
