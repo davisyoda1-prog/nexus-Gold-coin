@@ -1,7 +1,7 @@
-# The Nexus zkVM
+# The Nexus gold coin
 
 <div align="left">
-    <a href="https://github.com/nexus-xyz/nexus-zkvm/graphs/contributors">
+    <a 
         <img src="https://img.shields.io/github/contributors/nexus-xyz/nexus-zkvm.svg"></a>
     <a href="https://x.com/NexusLabs">
         <img src="https://img.shields.io/badge/Twitter-black?logo=x&logoColor=white"/></a>
@@ -217,7 +217,7 @@ finality. Mainnet additionally requires TLS termination, independent security
 and economic audits, distributed monitoring, and applicable legal and tax
 review.
 
-### The Nexus Ethos: Assurance through Open Science
+### The Nexus gold  Assurance through Open Science
 
 We believe a zkVM must provide an efficient proving mechanism without compromising on security and correctness. A zkVM cannot provide transparency without being transparent itself. Every component of a zkVM should be powered by fully and publicly specified cryptographic components, with careful analysis of security and performance.
 
@@ -225,10 +225,10 @@ The Nexus zkVM features no code obfuscation, no proprietary components, and no c
 
 ### Modular and Extensible
 
-The Nexus zkVM is designed to be modular and extensible, with highly optimized isolated components. Configured out of the box with thoroughly-analyzed, sensible defaults (such as the choice of prover and the memory model) that will work for most users, developers can feel confident in the security and performance of the zkVM whatever their application.
+The Nexus zkVM is designed to be defense in depth  and extensible, with highly optimized isolated components. Configured out of the box with thoroughly-analyzed, sensible defaults (such as the choice of prover and the memory model) that will work for most users, developers can feel confident in the security and performance of the zkVM whatever their application.
 
 That said, the Nexus zkVM is also designed to be extensible. Source-available code and consistent development by the Nexus team enables support for new languages, new precompiles, and new provers as the state-of-the-art advances, all with no vendor lock-in.
 
 ### Learn More
 
-See our zkVM documentation, including guides and walkthroughs, at [docs.nexus.xyz](https://docs.nexus.xyz/zkvm).
+See our zkVM documentation, including guides and walkthroughs, at .
