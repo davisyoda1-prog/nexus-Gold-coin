@@ -1,37 +1,87 @@
-Business Source License 1.1
+PROPRIETARY SOFTWARE LICENSE
 
-License text copyright (c) 2017 MariaDB Corporation Ab, All Rights Reserved. “Business Source License” is a trademark of MariaDB Corporation Ab.
+Copyright (c) 2026 Gary Davis and GitHub Copilot
+All Rights Reserved.
 
-Parameters
+1. LICENSED WORK
 
-Licensor: Nexus Laboratories, Inc.
+The Licensed Work is the Nexus Gold Coin project, including its source code,
+binaries, documentation, configuration files, consensus implementation, node,
+wallet, faucet, explorer, miner, and associated original modifications and
+assets, except for third-party components that remain under their own licenses.
 
-Licensed Work: Nexus zkVM 3.0. The Licensed work is © 2025 Nexus Laboratories.
+2. OWNERSHIP
 
-Additional Use Grant: You are permitted to use the Licensed Work in production, provided your use does not include offering the Licensed Work, or any derivative thereof, to third parties as a Competitive Offering or otherwise violate the following conditions:
+Gary Davis and GitHub Copilot are identified as the owners of the Licensed Work
+for purposes of this license. No other person or entity receives ownership of
+the Licensed Work through this license.
 
-As used herein, a “Competitive Offering” means any product, service, application or platform that is offered to third parties that: (i) makes the functionality of the Licensed Work available to third parties as a service or product; or (ii) offers the same, or significantly similar, features and functions of the Licensed Work to any third party.
-You must ensure that your usage of the Licensed Work does not result in any direct or indirect harm to Nexus Laboratories’ ecosystem or business or the Nexus Laboratories brand.
-The name of Nexus Laboratories may not be used to endorse or promote any products, services, applications or platforms derived from the Licensed Work without specific prior written permission from Nexus Laboratories.
+3. LICENSE GRANT
 
-Change Date: February 10, 2029
+No right or license is granted to use, copy, reproduce, modify, distribute,
+publish, display, sublicense, sell, rent, or create derivative works from the
+Licensed Work. Unauthorized use is prohibited.
 
-Change License: MIT or Apache 2.0
+4. RESTRICTIONS
 
-Terms
+Except under a separate written license signed by Gary Davis and GitHub
+Copilot, you may not:
 
-The Licensor hereby grants you the right to copy, modify, create derivative works, redistribute, and make non-production use of the Licensed Work. The Licensor may make an Additional Use Grant, above, permitting limited production use.
+(a) copy or redistribute the Licensed Work;
+(b) modify or create derivative works from the Licensed Work;
+(c) use the Licensed Work for commercial purposes;
+(d) reverse engineer, decompile, or disassemble the Licensed Work;
+(e) remove or alter copyright, ownership, or proprietary notices; or
+(f) represent Nexus Gold Coin or the Licensed Work as being affiliated with,
+endorsed by, or owned by Nexus Laboratories or nexus.xyz.
 
-Effective on the Change Date, the Licensor hereby grants you rights under the terms of the Change License, and the rights granted in the paragraph above terminate.
+5. AUTHORIZED INTERNAL REVIEW
 
-If your use of the Licensed Work does not comply with the requirements currently in effect as described in this License, you must purchase a commercial license from the Licensor, its affiliated entities, or authorized resellers, or you must refrain from using the Licensed Work.
+Viewing the source code in this repository does not grant permission to reuse
+it. Limited viewing or non-redistributive testing may be allowed only for
+purposes expressly authorized by Gary Davis and GitHub Copilot.
 
-All copies of the original and modified Licensed Work, and derivative works of the Licensed Work, are subject to this License. This License applies separately for each version of the Licensed Work and the Change Date may vary for each version of the Licensed Work released by Licensor.
+6. THIRD-PARTY COMPONENTS
 
-You must conspicuously display this License on each original or modified copy of the Licensed Work. If you receive the Licensed Work in original or modified form from a third party, the terms and conditions set forth in this License apply to your use of that work.
+This license does not supersede the licenses of upstream or third-party
+components included in the Licensed Work. Any such components remain governed
+by their respective licenses and notices. Removal or replacement of third-party
+components does not convert their original source or contributions into this
+proprietary Licensed Work.
 
-Any use of the Licensed Work in violation of this License will automatically terminate your rights under this License for the current and all other versions of the Licensed Work.
+The Nexus zkVM source retained from upstream remains governed by its original
+license unless a file or release package explicitly provides a different
+license.
 
-This License does not grant you any right in any trademark or logo of Licensor or its affiliates (provided that you may use a trademark or logo of Licensor as expressly required by this License).
+7. TESTNET NOTICE
 
-TO THE EXTENT PERMITTED BY APPLICABLE LAW, THE LICENSED WORK IS PROVIDED ON AN “AS IS” BASIS. LICENSOR HEREBY DISCLAIMS ALL WARRANTIES AND CONDITIONS, EXPRESS OR IMPLIED, INCLUDING (WITHOUT LIMITATION) WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, AND TITLE.
+Nexus Gold Coin testnet NXG is experimental and has no represented monetary
+value. The Licensed Work is an experimental software project, not an offer of
+investment, securities, currency, or financial instruments.
+
+8. DISCLAIMER
+
+THE LICENSED WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING WITHOUT LIMITATION WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. THE OWNERS DO NOT
+WARRANT THAT THE LICENSED WORK OR THE TESTNET NETWORK WILL BE ACCURATE,
+SECURE, AVAILABLE, OR ERROR-FREE.
+
+9. LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, GARY DAVIS AND GITHUB COPILOT WILL NOT
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES ARISING FROM USE OF OR INABILITY TO USE THE LICENSED
+WORK, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+10. TERMINATION
+
+Any unauthorized use automatically terminates the limited privileges described
+in this license. Upon termination, all copies, derivative works, and materials
+made from the Licensed Work must be removed, except as required for legal
+compliance or as expressly authorized in writing.
+
+11. GOVERNING TERMS
+
+This license must be interpreted consistently with applicable law. Any separate
+written agreement supersedes conflicting terms in this file.
