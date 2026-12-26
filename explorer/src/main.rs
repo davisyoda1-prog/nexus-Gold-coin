@@ -8,14 +8,15 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use clap::Parser;
-use reqwest::Client;
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -29,6 +30,10 @@ const MAX_UPSTREAM_BYTES: usize = 2 * 1024 * 1024;
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
 const STYLE_CSS: &str = include_str!("../static/style.css");
+const ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
+const ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-request-private-network");
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +54,10 @@ struct ExplorerConfig {
     max_concurrent_requests: usize,
     #[serde(default)]
     trusted_proxy_ips: Vec<IpAddr>,
+    #[serde(default)]
+    cors_allowed_origins: Vec<String>,
+    #[serde(default)]
+    allow_private_network: bool,
 }
 
 impl ExplorerConfig {
@@ -64,6 +73,7 @@ impl ExplorerConfig {
                 "max_concurrent_requests must be positive".into(),
             ));
         }
+        parse_allowed_origins(&config.cors_allowed_origins)?;
         Ok(config)
     }
 }
@@ -73,6 +83,8 @@ struct AppState {
     node_url: Arc<str>,
     faucet_url: Arc<str>,
     trusted_proxy_ips: Arc<[IpAddr]>,
+    cors_allowed_origins: Arc<[(String, HeaderValue)]>,
+    allow_private_network: bool,
     client: Client,
 }
 
@@ -90,6 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let config = ExplorerConfig::from_path(Cli::parse().config)?;
     let timeout = Duration::from_secs(config.request_timeout_seconds);
+    let cors_allowed_origins = parse_allowed_origins(&config.cors_allowed_origins)?;
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(timeout)
@@ -98,9 +111,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         node_url: config.node_url.trim_end_matches('/').into(),
         faucet_url: config.faucet_url.trim_end_matches('/').into(),
         trusted_proxy_ips: config.trusted_proxy_ips.into(),
+        cors_allowed_origins: cors_allowed_origins.into(),
+        allow_private_network: config.allow_private_network,
         client,
     };
-    let app = Router::new()
+    let app = build_app(state, config.max_concurrent_requests, timeout);
+    let listener = TcpListener::bind(config.listen).await?;
+    info!(listen = %config.listen, "Nexus Gold explorer started");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}
+
+fn build_app(state: AppState, max_concurrent_requests: usize, timeout: Duration) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
@@ -114,25 +141,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/faucet/claim",
             post(faucet_claim).layer(DefaultBodyLimit::max(MAX_CLAIM_BYTES)),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            cors_middleware,
+        ))
         .layer(
             ServiceBuilder::new()
-                .layer(GlobalConcurrencyLimitLayer::new(
-                    config.max_concurrent_requests,
-                ))
+                .layer(GlobalConcurrencyLimitLayer::new(max_concurrent_requests))
                 .layer(TimeoutLayer::with_status_code(
                     StatusCode::REQUEST_TIMEOUT,
                     timeout,
                 )),
         )
-        .with_state(state);
-    let listener = TcpListener::bind(config.listen).await?;
-    info!(listen = %config.listen, "Nexus Gold explorer started");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
-    Ok(())
+        .with_state(state)
 }
 
 async fn index() -> Response {
@@ -199,6 +220,122 @@ async fn faucet_claim(
         .send()
         .await?;
     upstream_response(response).await
+}
+
+fn parse_allowed_origins(origins: &[String]) -> Result<Vec<(String, HeaderValue)>, ExplorerError> {
+    let mut parsed = Vec::with_capacity(origins.len());
+    for origin in origins {
+        if origin.is_empty() || origin != origin.trim() || origin == "*" || origin.ends_with('/') {
+            return Err(ExplorerError::Configuration(format!(
+                "invalid CORS origin '{origin}'"
+            )));
+        }
+        let url = Url::parse(origin).map_err(|err| {
+            ExplorerError::Configuration(format!("invalid CORS origin '{origin}': {err}"))
+        })?;
+        let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && is_loopback);
+        if !scheme_ok
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != "/"
+            || url.origin().ascii_serialization() != *origin
+        {
+            return Err(ExplorerError::Configuration(format!(
+                "CORS origin '{origin}' must be a canonical https:// or loopback http:// origin"
+            )));
+        }
+        let header_value = HeaderValue::from_str(origin).map_err(|err| {
+            ExplorerError::Configuration(format!("invalid CORS origin header '{origin}': {err}"))
+        })?;
+        if !parsed.iter().any(|(existing, _)| existing == origin) {
+            parsed.push((origin.clone(), header_value));
+        }
+    }
+    Ok(parsed)
+}
+
+async fn cors_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let is_api = path == "/health" || path.starts_with("/api/");
+    if !is_api || state.cors_allowed_origins.is_empty() {
+        return next.run(request).await;
+    }
+
+    let origin_header = request.headers().get(header::ORIGIN);
+    let matched_origin = origin_header
+        .and_then(|value| value.to_str().ok())
+        .and_then(|origin| {
+            state
+                .cors_allowed_origins
+                .iter()
+                .find(|(allowed, _)| allowed == origin)
+                .map(|(_, header_value)| header_value.clone())
+        });
+
+    if request.method() == Method::OPTIONS {
+        if let Some(allowed_origin) = matched_origin {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            let headers = response.headers_mut();
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("content-type"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("600"),
+            );
+            headers.insert(
+                header::VARY,
+                HeaderValue::from_static("Origin, Access-Control-Request-Private-Network"),
+            );
+            if state.allow_private_network
+                && request
+                    .headers()
+                    .get(ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK)
+                    .and_then(|value| value.to_str().ok())
+                    == Some("true")
+            {
+                headers.insert(
+                    ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK,
+                    HeaderValue::from_static("true"),
+                );
+            }
+            add_security_headers(&mut response);
+            return response;
+        }
+        if origin_header.is_some() {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            response.headers_mut().insert(
+                header::VARY,
+                HeaderValue::from_static("Origin, Access-Control-Request-Private-Network"),
+            );
+            add_security_headers(&mut response);
+            return response;
+        }
+        return next.run(request).await;
+    }
+
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Origin, Access-Control-Request-Private-Network"),
+    );
+    if let Some(allowed_origin) = matched_origin {
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
+    }
+    response
 }
 
 fn resolve_client_ip(
@@ -404,5 +541,123 @@ mod tests {
         let mut bad_headers = HeaderMap::new();
         bad_headers.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
         assert!(resolve_client_ip(proxy, &bad_headers, &[proxy]).is_err());
+    }
+
+    #[test]
+    fn validates_cors_origins_strictly() {
+        let valid = parse_allowed_origins(&[
+            "https://davisyoda1-prog.github.io".to_string(),
+            "http://127.0.0.1:8081".to_string(),
+            "http://localhost:3000".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(valid.len(), 3);
+
+        for invalid in [
+            "*",
+            "https://davisyoda1-prog.github.io/",
+            "https://davisyoda1-prog.github.io/path",
+            "http://example.com",
+            "https://user:pass@example.com",
+            "https://davisyoda1-prog.github.io:443",
+        ] {
+            assert!(
+                parse_allowed_origins(&[invalid.to_string()]).is_err(),
+                "expected origin '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handles_cors_and_private_network_preflight_on_api_routes() {
+        let allowed = "https://davisyoda1-prog.github.io".to_string();
+        let state = AppState {
+            node_url: "http://127.0.0.1:1".into(),
+            faucet_url: "http://127.0.0.1:1".into(),
+            trusted_proxy_ips: Arc::from([]),
+            cors_allowed_origins: Arc::from(parse_allowed_origins(&[allowed.clone()]).unwrap()),
+            allow_private_network: true,
+            client: Client::new(),
+        };
+        let app = build_app(state, 8, Duration::from_secs(5));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = Client::new();
+        let base = format!("http://{addr}");
+
+        let preflight = client
+            .request(Method::OPTIONS, format!("{base}/api/accounts/deadbeef"))
+            .header(header::ORIGIN, &allowed)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header("access-control-request-private-network", "true")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            &allowed
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK)
+                .unwrap(),
+            "true"
+        );
+
+        let disallowed_preflight = client
+            .request(Method::OPTIONS, format!("{base}/api/status"))
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disallowed_preflight.status(), StatusCode::FORBIDDEN);
+        assert!(disallowed_preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        let health = client
+            .get(format!("{base}/health"))
+            .header(header::ORIGIN, &allowed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            health
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            &allowed
+        );
+
+        let root_page = client
+            .get(format!("{base}/"))
+            .header(header::ORIGIN, &allowed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(root_page.status(), StatusCode::OK);
+        assert!(root_page
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        server.abort();
     }
 }

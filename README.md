@@ -196,7 +196,11 @@ A static public landing page and read-only explorer console for GitHub Pages is
 also included under [website/](./website) and deployed via
 [Deploy GitHub Pages](./.github/workflows/pages.yml). It contains no secrets or
 credentials and connects only to a user-specified HTTPS explorer endpoint (or
-local loopback `http://127.0.0.1:8081`).
+local loopback `http://127.0.0.1:8081`). To allow cross-origin requests from a
+static frontend, configure `cors_allowed_origins` (for example
+`["https://davisyoda1-prog.github.io"]`) in `nexus-explorer.json`; wildcard
+`*` is rejected, and `allow_private_network: true` may be enabled for local
+loopback testing in Chromium-based browsers.
 
 Create a separate hybrid miner wallet and start useful-work automation:
 

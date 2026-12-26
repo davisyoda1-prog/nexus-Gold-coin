@@ -66,13 +66,14 @@ async function fetchJson(path, options = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
+    const headers = { ...(options.headers || {}) };
+    if (options.body !== undefined && !headers["content-type"]) {
+      headers["content-type"] = "application/json";
+    }
     const response = await fetch(`${activeEndpoint}${path}`, {
       ...options,
       signal: controller.signal,
-      headers: {
-        "content-type": "application/json",
-        ...(options.headers || {}),
-      },
+      headers,
     });
     const text = await response.text();
     let payload = {};

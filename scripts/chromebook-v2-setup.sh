@@ -204,7 +204,20 @@ if overwrite or not faucet_path.exists():
 explorer_path = cfg / "nexus-explorer-v2.json"
 if overwrite or not explorer_path.exists():
     explorer_cfg = json.loads((repo / "explorer/nexus-explorer.example.json").read_text(encoding="utf-8"))
+    explorer_cfg["cors_allowed_origins"] = ["https://davisyoda1-prog.github.io"]
+    explorer_cfg["allow_private_network"] = True
     explorer_path.write_text(json.dumps(explorer_cfg, indent=2) + "\n", encoding="utf-8")
+else:
+    explorer_cfg = json.loads(explorer_path.read_text(encoding="utf-8"))
+    updated = False
+    if "cors_allowed_origins" not in explorer_cfg:
+        explorer_cfg["cors_allowed_origins"] = ["https://davisyoda1-prog.github.io"]
+        updated = True
+    if "allow_private_network" not in explorer_cfg:
+        explorer_cfg["allow_private_network"] = True
+        updated = True
+    if updated:
+        explorer_path.write_text(json.dumps(explorer_cfg, indent=2) + "\n", encoding="utf-8")
 
 miner_path = cfg / "nexus-miner-v2.json"
 if overwrite or not miner_path.exists():

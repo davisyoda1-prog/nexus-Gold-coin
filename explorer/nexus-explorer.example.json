@@ -4,5 +4,7 @@
   "faucet_url": "http://127.0.0.1:8090",
   "request_timeout_seconds": 15,
   "max_concurrent_requests": 64,
-  "trusted_proxy_ips": ["127.0.0.1", "::1"]
+  "trusted_proxy_ips": ["127.0.0.1", "::1"],
+  "cors_allowed_origins": [],
+  "allow_private_network": false
 }
