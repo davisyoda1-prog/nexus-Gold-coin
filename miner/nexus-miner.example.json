@@ -1,0 +1,13 @@
+{
+  "node_url": "http://127.0.0.1:8080",
+  "network_name": "nexus-gold-public-testnet-v2-pqc",
+  "wallet_path": "~/.nexus-gold/miner-wallet.json",
+  "private_input_dir": "~/nexus-gold/miner-inputs",
+  "admin_token_env": "NEXUS_NODE_ADMIN_TOKEN",
+  "poll_interval_seconds": 15,
+  "failed_job_retry_seconds": 300,
+  "request_timeout_seconds": 60,
+  "max_program_bytes": 67108864,
+  "max_public_input_bytes": 16777216,
+  "max_private_input_bytes": 16777216
+}

@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1:8090",
+  "node_url": "http://127.0.0.1:8080",
+  "network_name": "nexus-gold-public-testnet-v2-pqc",
+  "wallet_path": "~/.nexus-gold/faucet-wallet.json",
+  "ledger_path": "~/nexus-gold/faucet-claims.jsonl",
+  "faucet_address": "REPLACE_WITH_NEW_PQC_FAUCET_ADDRESS",
+  "claim_amount": 1000000000,
+  "transaction_fee": 0,
+  "reserve_balance": 10000000000000,
+  "address_cooldown_seconds": 86400,
+  "client_cooldown_seconds": 60,
+  "address_daily_limit": 1000000000,
+  "client_daily_claim_limit": 10,
+  "daily_total_limit": 100000000000,
+  "request_timeout_seconds": 15,
+  "max_concurrent_requests": 16,
+  "trusted_proxy_ips": ["127.0.0.1", "::1"]
+}

@@ -1,5 +1,4 @@
 target
-Cargo.lock
 
 # test binaries
 *.elf
@@ -14,6 +13,9 @@ Cargo.lock
 
 # proof file
 nexus-proof
+.nexus-gold-testnet/
+/deploy/docker-compose/.env
+/deploy/docker-compose/backups/
 
 # macos
 .DS_Store

@@ -36,7 +36,7 @@ fn main() {
         .expect("failed to retrieve public output");
     assert_eq!(output, 15); // z = 15
 
-    println!("output is {}!", output);
+    println!("output is {output}!");
     println!(
         ">>>>> Logging\n{}<<<<<",
         view.logs().expect("failed to retrieve debug logs").join("")

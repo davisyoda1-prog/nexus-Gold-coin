@@ -1,0 +1,66 @@
+name: nexus-gold-bootstrap
+
+x-node: &node
+  image: nexus-gold-node:testnet
+  build:
+    context: ../..
+    dockerfile: deploy/docker-compose/Dockerfile
+  restart: unless-stopped
+  environment:
+    NEXUS_NODE_ADMIN_TOKEN: ${NEXUS_NODE_ADMIN_TOKEN:?set NEXUS_NODE_ADMIN_TOKEN in .env}
+    RUST_LOG: nexus_node=info
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+  mem_limit: 4g
+  cpus: 2.0
+  healthcheck:
+    test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
+    interval: 15s
+    timeout: 3s
+    retries: 5
+    start_period: 30s
+  networks:
+    - nexus-gold
+
+services:
+  bootstrap-1:
+    <<: *node
+    command: ["--config", "/etc/nexus-gold/node.json"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./nodes/bootstrap-1.json:/etc/nexus-gold/node.json:ro
+      - bootstrap-1-data:/data
+
+  bootstrap-2:
+    <<: *node
+    command: ["--config", "/etc/nexus-gold/node.json"]
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - ./nodes/bootstrap-2.json:/etc/nexus-gold/node.json:ro
+      - bootstrap-2-data:/data
+
+  bootstrap-3:
+    <<: *node
+    command: ["--config", "/etc/nexus-gold/node.json"]
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - ./nodes/bootstrap-3.json:/etc/nexus-gold/node.json:ro
+      - bootstrap-3-data:/data
+
+networks:
+  nexus-gold:
+    driver: bridge
+
+volumes:
+  bootstrap-1-data:
+  bootstrap-2-data:
+  bootstrap-3-data:

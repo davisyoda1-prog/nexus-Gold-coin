@@ -8,7 +8,7 @@ fn main() {
 
     let mut z: i32 = -1;
     if let Ok((x, y)) = input {
-        println!("Read private input: ({}, {})", x, y);
+        println!("Read private input: ({x}, {y})");
 
         z = (x * y) as i32;
     } else {

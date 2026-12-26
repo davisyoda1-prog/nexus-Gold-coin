@@ -1,0 +1,25 @@
+[package]
+name = "nexus-miner"
+authors = { workspace = true }
+version = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+clap.workspace = true
+hex.workspace = true
+nexus-chain = { path = "../chain" }
+nexus-core = { path = "../core" }
+nexus-wallet = { path = "../wallet" }
+postcard.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

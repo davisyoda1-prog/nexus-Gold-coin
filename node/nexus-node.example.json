@@ -1,0 +1,20 @@
+{
+  "network_name": "nexus-gold-public-testnet-v2-pqc",
+  "listen": "0.0.0.0:8080",
+  "public_url": "http://127.0.0.1:8080",
+  "data_dir": ".nexus-gold-testnet",
+  "peers": [],
+  "treasury_address": "REPLACE_WITH_NEW_PQC_OWNER_ADDRESS",
+  "faucet_address": "REPLACE_WITH_NEW_PQC_FAUCET_ADDRESS",
+  "faucet_balance": 100000000000000,
+  "block_reward": 5000000000,
+  "max_supply": 2100000000000000,
+  "minimum_job_bounty": 1000000,
+  "treasury_share_percent": 5,
+  "sync_interval_seconds": 10,
+  "max_reorg_depth": 64,
+  "admin_token_env": "NEXUS_NODE_ADMIN_TOKEN",
+  "rpc_rate_limit_per_minute": 120,
+  "rpc_max_concurrent_requests": 64,
+  "rpc_timeout_seconds": 30
+}

@@ -19,8 +19,7 @@ const STAGE_STATS_LEN: usize = 7;
 impl StageStats {
     /// Write the header for a stage with a given prefix.
     pub fn header_with_prefix(prefix: &str) -> String {
-        format!("{}_speed_khz,{}_overhead,{}_peak_cpu_percentage,{}_peak_memory_gb,{}_duration,{}_sys_time,{}_user_time",
-            prefix, prefix, prefix, prefix, prefix, prefix, prefix)
+        format!("{prefix}_speed_khz,{prefix}_overhead,{prefix}_peak_cpu_percentage,{prefix}_peak_memory_gb,{prefix}_duration,{prefix}_sys_time,{prefix}_user_time")
     }
 
     /// Parse a stage's statistics from CSV record fields starting at the given offset.
