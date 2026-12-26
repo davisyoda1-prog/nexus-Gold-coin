@@ -3,7 +3,15 @@ set -euo pipefail
 
 REPO_URL="${NEXUS_REPO_URL:-https://github.com/davisyoda1-prog/nexus-Gold-coin.git}"
 REPO_BRANCH="${NEXUS_REPO_BRANCH:-nexus-gold-testnet-v0.1.0}"
-REPO_DIR="${NEXUS_REPO_DIR:-$HOME/nexus-Gold-coin}"
+if [[ -n "${NEXUS_REPO_DIR:-}" ]]; then
+    REPO_DIR="$NEXUS_REPO_DIR"
+elif [[ -d "$HOME/nexus-Gold-coin/.git" ]]; then
+    REPO_DIR="$HOME/nexus-Gold-coin"
+elif [[ -d "$HOME/nexus-gold-source/.git" ]]; then
+    REPO_DIR="$HOME/nexus-gold-source"
+else
+    REPO_DIR="$HOME/nexus-Gold-coin"
+fi
 WALLET_DIR="$HOME/.nexus-gold"
 CONFIG_DIR="$HOME/nexus-gold"
 BIN_DIR="$HOME/.local/bin"
