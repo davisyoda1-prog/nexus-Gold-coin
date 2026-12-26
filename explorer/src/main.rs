@@ -235,9 +235,13 @@ async fn upstream_response(response: reqwest::Response) -> Result<Response, ApiE
     }
     let status = StatusCode::from_u16(response.status().as_u16())
         .map_err(|_| ApiError::bad_gateway("upstream returned an invalid status"))?;
-    let bytes = response.bytes().await?;
-    if bytes.len() > MAX_UPSTREAM_BYTES {
-        return Err(ApiError::bad_gateway("upstream response is too large"));
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BYTES {
+            return Err(ApiError::bad_gateway("upstream response is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
