@@ -2,8 +2,6 @@
 
 set -e
 eval `ssh-agent -s`
-echo "$deploy_key" > key
-chmod 600 key
-ssh-add key
+printf '%s\n' "$deploy_key" | ssh-add -
 echo
 cargo update
