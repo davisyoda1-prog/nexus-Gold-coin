@@ -3,5 +3,6 @@
   "node_url": "http://127.0.0.1:8080",
   "faucet_url": "http://127.0.0.1:8090",
   "request_timeout_seconds": 15,
-  "max_concurrent_requests": 64
+  "max_concurrent_requests": 64,
+  "trusted_proxy_ips": ["127.0.0.1", "::1"]
 }

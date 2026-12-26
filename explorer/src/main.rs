@@ -1,9 +1,15 @@
-use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     body::Body,
     extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -13,7 +19,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tower::{limit::ConcurrencyLimitLayer, ServiceBuilder};
+use tower::{limit::GlobalConcurrencyLimitLayer, ServiceBuilder};
 use tower_http::timeout::TimeoutLayer;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -41,6 +47,8 @@ struct ExplorerConfig {
     faucet_url: String,
     request_timeout_seconds: u64,
     max_concurrent_requests: usize,
+    #[serde(default)]
+    trusted_proxy_ips: Vec<IpAddr>,
 }
 
 impl ExplorerConfig {
@@ -64,6 +72,7 @@ impl ExplorerConfig {
 struct AppState {
     node_url: Arc<str>,
     faucet_url: Arc<str>,
+    trusted_proxy_ips: Arc<[IpAddr]>,
     client: Client,
 }
 
@@ -88,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         node_url: config.node_url.trim_end_matches('/').into(),
         faucet_url: config.faucet_url.trim_end_matches('/').into(),
+        trusted_proxy_ips: config.trusted_proxy_ips.into(),
         client,
     };
     let app = Router::new()
@@ -106,7 +116,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .layer(
             ServiceBuilder::new()
-                .layer(ConcurrencyLimitLayer::new(config.max_concurrent_requests))
+                .layer(GlobalConcurrencyLimitLayer::new(
+                    config.max_concurrent_requests,
+                ))
                 .layer(TimeoutLayer::with_status_code(
                     StatusCode::REQUEST_TIMEOUT,
                     timeout,
@@ -174,17 +186,42 @@ async fn faucet_status(State(state): State<AppState>) -> Result<Response, ApiErr
 async fn faucet_claim(
     State(state): State<AppState>,
     ConnectInfo(client): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(claim): Json<ClaimRequest>,
 ) -> Result<Response, ApiError> {
     validate_address(&claim.address)?;
+    let client_ip = resolve_client_ip(client.ip(), &headers, &state.trusted_proxy_ips)?;
     let response = state
         .client
         .post(format!("{}/v1/claim", state.faucet_url))
-        .header("x-forwarded-for", client.ip().to_string())
+        .header("x-forwarded-for", client_ip.to_string())
         .json(&claim)
         .send()
         .await?;
     upstream_response(response).await
+}
+
+fn resolve_client_ip(
+    peer: IpAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpAddr],
+) -> Result<IpAddr, ApiError> {
+    if !trusted_proxies.contains(&peer) {
+        return Ok(peer);
+    }
+    let Some(forwarded) = headers.get("x-forwarded-for") else {
+        return Ok(peer);
+    };
+    let forwarded = forwarded
+        .to_str()
+        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
+    forwarded
+        .split(',')
+        .next()
+        .map(str::trim)
+        .ok_or_else(|| ApiError::bad_request("empty X-Forwarded-For header"))?
+        .parse()
+        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For client address"))
 }
 
 async fn proxy_get(state: &AppState, base_url: &str, path: &str) -> Result<Response, ApiError> {
@@ -333,5 +370,35 @@ mod tests {
                 .unwrap(),
             "nosniff"
         );
+    }
+
+    #[test]
+    fn resolves_forwarded_client_ip_only_from_trusted_proxies() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let untrusted: IpAddr = "198.51.100.10".parse().unwrap();
+        let real_client: IpAddr = "203.0.113.42".parse().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "203.0.113.42, 127.0.0.1".parse().unwrap(),
+        );
+
+        assert_eq!(
+            resolve_client_ip(proxy, &headers, &[proxy]).unwrap(),
+            real_client
+        );
+        assert_eq!(
+            resolve_client_ip(untrusted, &headers, &[proxy]).unwrap(),
+            untrusted
+        );
+        assert_eq!(
+            resolve_client_ip(proxy, &HeaderMap::new(), &[proxy]).unwrap(),
+            proxy
+        );
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+        assert!(resolve_client_ip(proxy, &bad_headers, &[proxy]).is_err());
     }
 }

@@ -186,9 +186,11 @@ nexus-explorer --config "$HOME/nexus-gold/nexus-explorer.json"
 ```
 
 Open `http://127.0.0.1:8081`. For public operation, terminate TLS at a hardened
-reverse proxy. The explorer uses compact node responses, enforces response
-limits, applies a restrictive Content Security Policy, and never receives the
-node administrative token.
+reverse proxy and list only the proxy IPs in `trusted_proxy_ips` (the proxy
+must overwrite `X-Forwarded-For` with the real client IP before forwarding so
+the explorer forwards the real client IP to the faucet). The explorer uses
+compact node responses, enforces response limits, applies a restrictive Content
+Security Policy, and never receives the node administrative token.
 
 Create a separate hybrid miner wallet and start useful-work automation:
 
