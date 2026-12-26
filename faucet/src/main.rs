@@ -124,14 +124,15 @@ struct NodeStatus {
 }
 
 #[derive(Deserialize)]
-struct AccountResponse {
-    balance: u64,
-    next_nonce: u64,
+struct AccountPendingResponse {
+    confirmed_balance: u64,
+    confirmed_next_nonce: u64,
+    has_pending_transactions: bool,
 }
 
 #[derive(Deserialize)]
-struct MempoolResponse {
-    transactions: Vec<Transaction>,
+struct TransactionStatusResponse {
+    status: String,
 }
 
 #[derive(Deserialize)]
@@ -276,33 +277,18 @@ async fn claim(
         &state.client,
         node,
         state.faucet_address,
-        &mut runtime.ledger,
+        state.chain_id,
+        state.genesis_hash,
+        state.config.transaction_fee,
+        &mut runtime,
     )
     .await?;
     runtime.ledger.check(now, client_ip, recipient)?;
 
-    let mempool: MempoolResponse = state
-        .client
-        .get(format!("{node}/v1/mempool?limit=200"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    if mempool
-        .transactions
-        .iter()
-        .any(|transaction| transaction.sender() == state.faucet_address)
-    {
-        return Err(ApiError::unavailable(
-            "a faucet transaction is pending block inclusion",
-        ));
-    }
-
-    let account: AccountResponse = state
+    let account: AccountPendingResponse = state
         .client
         .get(format!(
-            "{node}/v1/accounts/{}",
+            "{node}/v1/accounts/{}/pending",
             hex::encode(state.faucet_address.0)
         ))
         .send()
@@ -310,13 +296,19 @@ async fn claim(
         .error_for_status()?
         .json()
         .await?;
+    if account.has_pending_transactions {
+        return Err(ApiError::unavailable(
+            "a faucet transaction is pending block inclusion",
+        ));
+    }
+
     let required = state
         .config
         .reserve_balance
         .checked_add(state.config.claim_amount)
         .and_then(|amount| amount.checked_add(state.config.transaction_fee))
         .ok_or_else(|| ApiError::internal("faucet balance requirement overflow"))?;
-    if account.balance < required {
+    if account.confirmed_balance < required {
         return Err(ApiError::unavailable("faucet reserve protection is active"));
     }
 
@@ -327,7 +319,7 @@ async fn claim(
         recipient,
         state.config.claim_amount,
         state.config.transaction_fee,
-        account.next_nonce,
+        account.confirmed_next_nonce,
     )?;
     let transaction_id = transaction.id()?;
     runtime.ledger.append(ClaimRecord {
@@ -350,7 +342,7 @@ async fn claim(
             "node did not accept the payout; retry later after reconciliation",
         ));
     }
-    runtime.ledger.mark_delivered(transaction_id)?;
+    // Keep the signed transaction until canonical block inclusion is confirmed on-chain.
     Ok(Json(ClaimResponse {
         transaction_id,
         amount: state.config.claim_amount,
@@ -361,15 +353,18 @@ async fn reconcile_pending_payouts(
     client: &reqwest::Client,
     node: &str,
     faucet_address: Address,
-    ledger: &mut FaucetLedger,
+    chain_id: Hash,
+    genesis_hash: Hash,
+    transaction_fee: u64,
+    runtime: &mut Runtime,
 ) -> Result<(), ApiError> {
-    let pending = ledger.pending_payouts();
+    let pending = runtime.ledger.pending_payouts();
     if pending.is_empty() {
         return Ok(());
     }
-    let account: AccountResponse = client
+    let account: AccountPendingResponse = client
         .get(format!(
-            "{node}/v1/accounts/{}",
+            "{node}/v1/accounts/{}/pending",
             hex::encode(faucet_address.0)
         ))
         .send()
@@ -378,24 +373,69 @@ async fn reconcile_pending_payouts(
         .json()
         .await?;
     for record in pending {
-        let Some(transaction) = record.transaction else {
-            continue;
-        };
-        if transaction.nonce() < account.next_nonce {
-            ledger.mark_delivered(record.transaction_id)?;
-            continue;
-        }
-        let response = client
-            .post(format!("{node}/v1/transactions"))
-            .json(&transaction)
+        let tx_status: TransactionStatusResponse = client
+            .get(format!(
+                "{node}/v1/transactions/{}/status",
+                hex::encode(record.transaction_id.0)
+            ))
             .send()
+            .await?
+            .error_for_status()?
+            .json()
             .await?;
-        if response.status().is_success() {
-            ledger.mark_delivered(record.transaction_id)?;
-        } else {
-            return Err(ApiError::unavailable(
-                "previous faucet payout is still pending node delivery",
-            ));
+        match tx_status.status.as_str() {
+            "confirmed" => {
+                runtime.ledger.mark_delivered(record.transaction_id)?;
+            }
+            "pending" => {
+                return Err(ApiError::unavailable(
+                    "previous faucet payout is pending block confirmation",
+                ));
+            }
+            _ => {
+                let Some(transaction) = record.transaction else {
+                    continue;
+                };
+                if transaction.nonce() >= account.confirmed_next_nonce {
+                    let response = client
+                        .post(format!("{node}/v1/transactions"))
+                        .json(&transaction)
+                        .send()
+                        .await?;
+                    if response.status().is_success() {
+                        return Err(ApiError::unavailable(
+                            "previous faucet payout was resubmitted and awaits block confirmation",
+                        ));
+                    }
+                    return Err(ApiError::unavailable(
+                        "previous faucet payout is still pending node delivery",
+                    ));
+                }
+                // Original nonce was spent by another transaction; re-sign at current confirmed nonce.
+                let replacement = Transaction::signed_transfer(
+                    &runtime.signing_key,
+                    chain_id,
+                    genesis_hash,
+                    record.recipient,
+                    record.amount,
+                    transaction_fee,
+                    account.confirmed_next_nonce,
+                )?;
+                let replacement_id = replacement.id()?;
+                runtime.ledger.replace_payout(
+                    record.transaction_id,
+                    replacement_id,
+                    replacement.clone(),
+                )?;
+                let _ = client
+                    .post(format!("{node}/v1/transactions"))
+                    .json(&replacement)
+                    .send()
+                    .await?;
+                return Err(ApiError::unavailable(
+                    "previous faucet payout was re-issued and awaits block confirmation",
+                ));
+            }
         }
     }
     Ok(())

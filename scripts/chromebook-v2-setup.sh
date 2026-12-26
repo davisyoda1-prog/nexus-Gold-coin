@@ -18,18 +18,23 @@ BIN_DIR="$HOME/.local/bin"
 DATA_DIR="$CONFIG_DIR/data-v2"
 TOKEN_FILE="$CONFIG_DIR/admin-token"
 SKIP_USB_BACKUP=false
+OVERWRITE_CONFIGS=false
 
 for arg in "$@"; do
     case "$arg" in
         --skip-usb-backup)
             SKIP_USB_BACKUP=true
             ;;
+        --overwrite-configs)
+            OVERWRITE_CONFIGS=true
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: chromebook-v2-setup.sh [--skip-usb-backup]
+Usage: chromebook-v2-setup.sh [--skip-usb-backup] [--overwrite-configs]
 
 Safely backs up existing v2 hybrid wallets to a Linux-shared USB drive,
-updates and builds the Nexus Gold v2 binaries, generates isolated v2 configs,
+updates and builds the Nexus Gold v2 binaries, generates isolated v2 configs
+when missing (preserving existing configs unless --overwrite-configs is given),
 and installs simple launcher commands in ~/.local/bin.
 EOF
             exit 0
@@ -128,12 +133,15 @@ else
 fi
 
 echo "Building Nexus Gold v2 release binaries (this may take a few minutes)..."
-cargo build --manifest-path "$REPO_DIR/Cargo.toml" --locked --release \
-    -p nexus-node \
-    -p nexus-wallet \
-    -p nexus-faucet \
-    -p nexus-explorer \
-    -p nexus-miner
+(
+    cd "$REPO_DIR"
+    cargo build --locked --release \
+        -p nexus-node \
+        -p nexus-wallet \
+        -p nexus-faucet \
+        -p nexus-explorer \
+        -p nexus-miner
+)
 
 mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR" "$CONFIG_DIR/miner-inputs"
 for binary in nexus-node nexus-wallet nexus-faucet nexus-explorer nexus-miner; do
@@ -160,6 +168,7 @@ export NEXUS_FAUCET_ADDR="$FAUCET_ADDRESS"
 export NEXUS_OWNER_WALLET="$OWNER_WALLET"
 export NEXUS_FAUCET_WALLET="$FAUCET_WALLET"
 export NEXUS_MINER_WALLET="$MINER_WALLET"
+export NEXUS_OVERWRITE_CONFIGS="$OVERWRITE_CONFIGS"
 
 python3 - <<'PY'
 import json
@@ -170,33 +179,40 @@ repo = Path(os.environ["NEXUS_REPO_DIR"])
 cfg = Path(os.environ["NEXUS_CONFIG_DIR"])
 owner_addr = os.environ["NEXUS_OWNER_ADDR"]
 faucet_addr = os.environ["NEXUS_FAUCET_ADDR"]
+overwrite = os.environ.get("NEXUS_OVERWRITE_CONFIGS") == "true"
 
-node_cfg = json.loads((repo / "node/nexus-node.example.json").read_text(encoding="utf-8"))
-if node_cfg["treasury_address"].startswith("REPLACE_"):
-    node_cfg["treasury_address"] = owner_addr
-if node_cfg["faucet_address"].startswith("REPLACE_"):
-    node_cfg["faucet_address"] = faucet_addr
-node_cfg["data_dir"] = os.environ["NEXUS_DATA_DIR"]
-(cfg / "nexus-node-v2.json").write_text(json.dumps(node_cfg, indent=2) + "\n", encoding="utf-8")
+node_path = cfg / "nexus-node-v2.json"
+if overwrite or not node_path.exists():
+    node_cfg = json.loads((repo / "node/nexus-node.example.json").read_text(encoding="utf-8"))
+    if node_cfg["treasury_address"].startswith("REPLACE_"):
+        node_cfg["treasury_address"] = owner_addr
+    if node_cfg["faucet_address"].startswith("REPLACE_"):
+        node_cfg["faucet_address"] = faucet_addr
+    node_cfg["data_dir"] = os.environ["NEXUS_DATA_DIR"]
+    node_path.write_text(json.dumps(node_cfg, indent=2) + "\n", encoding="utf-8")
 
-faucet_cfg = json.loads((repo / "faucet/nexus-faucet.example.json").read_text(encoding="utf-8"))
-if faucet_cfg["faucet_address"].startswith("REPLACE_"):
-    faucet_cfg["faucet_address"] = faucet_addr
-faucet_cfg["wallet_path"] = os.environ["NEXUS_FAUCET_WALLET"]
-faucet_cfg["ledger_path"] = str(cfg / "faucet-claims-v2.jsonl")
 faucet_path = cfg / "nexus-faucet-v2.json"
-faucet_path.write_text(json.dumps(faucet_cfg, indent=2) + "\n", encoding="utf-8")
-os.chmod(faucet_path, 0o600)
+if overwrite or not faucet_path.exists():
+    faucet_cfg = json.loads((repo / "faucet/nexus-faucet.example.json").read_text(encoding="utf-8"))
+    if faucet_cfg["faucet_address"].startswith("REPLACE_"):
+        faucet_cfg["faucet_address"] = faucet_addr
+    faucet_cfg["wallet_path"] = os.environ["NEXUS_FAUCET_WALLET"]
+    faucet_cfg["ledger_path"] = str(cfg / "faucet-claims-v2.jsonl")
+    faucet_path.write_text(json.dumps(faucet_cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(faucet_path, 0o600)
 
-explorer_cfg = json.loads((repo / "explorer/nexus-explorer.example.json").read_text(encoding="utf-8"))
-(cfg / "nexus-explorer-v2.json").write_text(json.dumps(explorer_cfg, indent=2) + "\n", encoding="utf-8")
+explorer_path = cfg / "nexus-explorer-v2.json"
+if overwrite or not explorer_path.exists():
+    explorer_cfg = json.loads((repo / "explorer/nexus-explorer.example.json").read_text(encoding="utf-8"))
+    explorer_path.write_text(json.dumps(explorer_cfg, indent=2) + "\n", encoding="utf-8")
 
-miner_cfg = json.loads((repo / "miner/nexus-miner.example.json").read_text(encoding="utf-8"))
-miner_cfg["wallet_path"] = os.environ["NEXUS_MINER_WALLET"]
-miner_cfg["private_input_dir"] = str(cfg / "miner-inputs")
 miner_path = cfg / "nexus-miner-v2.json"
-miner_path.write_text(json.dumps(miner_cfg, indent=2) + "\n", encoding="utf-8")
-os.chmod(miner_path, 0o600)
+if overwrite or not miner_path.exists():
+    miner_cfg = json.loads((repo / "miner/nexus-miner.example.json").read_text(encoding="utf-8"))
+    miner_cfg["wallet_path"] = os.environ["NEXUS_MINER_WALLET"]
+    miner_cfg["private_input_dir"] = str(cfg / "miner-inputs")
+    miner_path.write_text(json.dumps(miner_cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(miner_path, 0o600)
 PY
 
 cat > "$BIN_DIR/nexus-v2-node" <<'EOF'

@@ -22,8 +22,8 @@ This fork includes an independent, experimental Layer 1 consensus core in
 [`chain`](./chain). It is not the official Nexus network and does not imply
 ownership of or affiliation with `nexus.xyz`.
 
-Instead of spending energy on arbitrary hash puzzles, a block must contain at
-least one valid Nexus zkVM proof for a bounty-backed computation:
+Instead of spending energy on arbitrary hash puzzles, a block must contain
+exactly one valid Nexus zkVM proof for a bounty-backed computation:
 
 1. A requester signs and publishes a job containing a Nexus RISC-V program,
    public input, bounty, and transaction fee.

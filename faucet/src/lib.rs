@@ -71,7 +71,14 @@ pub struct ClaimRecord {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum LedgerEntry {
-    Delivered { delivered_transaction_id: Hash },
+    Delivered {
+        delivered_transaction_id: Hash,
+    },
+    Replaced {
+        old_transaction_id: Hash,
+        new_transaction_id: Hash,
+        new_transaction: Box<Transaction>,
+    },
     Claim(Box<ClaimRecord>),
 }
 
@@ -80,6 +87,7 @@ pub struct FaucetLedger {
     records: Vec<ClaimRecord>,
     file: File,
     path: PathBuf,
+    _lock_file: File,
 }
 
 impl FaucetLedger {
@@ -91,6 +99,7 @@ impl FaucetLedger {
                 fs::create_dir_all(parent)?;
             }
         }
+        let lock_file = acquire_ledger_lock(&path)?;
         let mut records: Vec<ClaimRecord> = Vec::new();
         let mut truncate_to = None;
         let mut file_size = 0_u64;
@@ -139,6 +148,21 @@ impl FaucetLedger {
                         }
                         valid_offset += read as u64;
                     }
+                    Ok(LedgerEntry::Replaced {
+                        old_transaction_id,
+                        new_transaction_id,
+                        new_transaction,
+                    }) => {
+                        if let Some(record) = records
+                            .iter_mut()
+                            .rev()
+                            .find(|record| record.transaction_id == old_transaction_id)
+                        {
+                            record.transaction_id = new_transaction_id;
+                            record.transaction = Some(*new_transaction);
+                        }
+                        valid_offset += read as u64;
+                    }
                     Err(error) => {
                         let current_pos = valid_offset + read as u64;
                         if current_pos == file_size {
@@ -177,6 +201,7 @@ impl FaucetLedger {
             records,
             file,
             path,
+            _lock_file: lock_file,
         };
         if file_size >= COMPACT_LEDGER_BYTES {
             let now = SystemTime::now()
@@ -281,6 +306,29 @@ impl FaucetLedger {
         Ok(())
     }
 
+    pub fn replace_payout(
+        &mut self,
+        old_transaction_id: Hash,
+        new_transaction_id: Hash,
+        new_transaction: Transaction,
+    ) -> Result<(), LedgerError> {
+        self.append_entry(&LedgerEntry::Replaced {
+            old_transaction_id,
+            new_transaction_id,
+            new_transaction: Box::new(new_transaction.clone()),
+        })?;
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .rev()
+            .find(|record| record.transaction_id == old_transaction_id)
+        {
+            record.transaction_id = new_transaction_id;
+            record.transaction = Some(new_transaction);
+        }
+        Ok(())
+    }
+
     pub fn pending_payouts(&self) -> Vec<ClaimRecord> {
         self.records
             .iter()
@@ -302,7 +350,7 @@ impl FaucetLedger {
             .collect();
         let temporary_path = self.path.with_extension("jsonl.tmp");
         let mut options = OpenOptions::new();
-        options.create(true).truncate(true).write(true);
+        options.create(true).truncate(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -315,19 +363,15 @@ impl FaucetLedger {
             temporary.write_all(&bytes)?;
         }
         temporary.sync_all()?;
-        drop(temporary);
         fs::rename(&temporary_path, &self.path)?;
+        temporary.seek(SeekFrom::End(0))?;
+        self.file = temporary;
+        self.records = retained;
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 File::open(parent)?.sync_all()?;
             }
         }
-        let mut reopened_options = OpenOptions::new();
-        reopened_options.read(true).write(true);
-        let mut reopened = reopened_options.open(&self.path)?;
-        reopened.seek(SeekFrom::End(0))?;
-        self.file = reopened;
-        self.records = retained;
         Ok(())
     }
 
@@ -361,6 +405,48 @@ impl FaucetLedger {
 
     pub fn policy(&self) -> FaucetPolicy {
         self.policy
+    }
+}
+
+fn acquire_ledger_lock(path: &Path) -> Result<File, LedgerError> {
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        options
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600);
+        let file = options.open(&lock_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(LedgerError::Locked(format!(
+                "faucet ledger {} is already locked by another process: {error}",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        options
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|error| {
+                LedgerError::Locked(format!(
+                    "faucet ledger {} could not be locked: {error}",
+                    path.display()
+                ))
+            })
     }
 }
 
@@ -407,6 +493,8 @@ pub enum LedgerError {
     Io(#[from] std::io::Error),
     #[error("faucet ledger JSON failed: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Locked(String),
 }
 
 #[cfg(test)]
@@ -532,6 +620,10 @@ mod tests {
         drop(file);
 
         let mut ledger = FaucetLedger::open(&path, policy()).unwrap();
+        assert!(matches!(
+            FaucetLedger::open(&path, policy()),
+            Err(LedgerError::Locked(_))
+        ));
         assert_eq!(ledger.distributed_last_day(101).unwrap(), 100);
         assert!(ledger.pending_payouts().is_empty());
         ledger.compact(101).unwrap();

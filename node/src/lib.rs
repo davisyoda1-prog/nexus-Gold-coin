@@ -15,9 +15,9 @@ use std::{
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State},
-    http::{header::AUTHORIZATION, HeaderMap, Request, StatusCode},
+    http::{header::AUTHORIZATION, header::CONTENT_TYPE, HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -31,7 +31,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tokio::{net::TcpListener, task, time};
+use tokio::{net::TcpListener, sync::Semaphore, task, time};
 use tower::{limit::GlobalConcurrencyLimitLayer, ServiceBuilder};
 use tower_http::timeout::TimeoutLayer;
 use tracing::{info, warn};
@@ -49,6 +49,9 @@ const MAX_TRANSACTION_POOL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORK_POOL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEMPOOL_RESPONSE_ITEMS: usize = 200;
 const MAX_MEMPOOL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SYNC_BATCH_BLOCKS: u64 = 64;
+const MAX_SYNC_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONCURRENT_GOSSIP: usize = 16;
 const MAX_PEERS: usize = 256;
 const MAX_RATE_CLIENTS: usize = 10_000;
 const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
@@ -213,7 +216,7 @@ impl BlockStore {
             }
             let block: Block = postcard::from_bytes(&bytes)
                 .map_err(|error| NodeError::CorruptBlockLog(error.to_string()))?;
-            chain.add_block(block)?;
+            chain.replay_block(block)?;
         }
         Ok(())
     }
@@ -257,7 +260,7 @@ impl BlockStore {
         Ok(())
     }
 
-    fn replace(&mut self, blocks: &[Block]) -> Result<(), NodeError> {
+    fn replace(&mut self, blocks: &[Arc<Block>]) -> Result<(), NodeError> {
         if self.broken {
             return Err(NodeError::CorruptBlockLog(
                 "block store requires restart after an incomplete rollback".into(),
@@ -270,7 +273,7 @@ impl BlockStore {
             .write(true)
             .open(&temporary_path)?;
         for block in blocks {
-            let bytes = postcard::to_stdvec(block)?;
+            let bytes = postcard::to_stdvec(block.as_ref())?;
             if bytes.len() > MAX_BLOCK_BYTES {
                 return Err(NodeError::BlockTooLarge(bytes.len()));
             }
@@ -279,6 +282,8 @@ impl BlockStore {
         }
         temporary.sync_all()?;
         drop(temporary);
+        // Mark store unusable across rename until directory sync and reopen succeed.
+        self.broken = true;
         fs::rename(&temporary_path, &self.path)?;
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -286,6 +291,7 @@ impl BlockStore {
             }
         }
         self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        self.broken = false;
         Ok(())
     }
 }
@@ -481,31 +487,35 @@ impl WorkPool {
         miner: Address,
         parent: Hash,
         claim: WorkClaim,
-    ) -> Result<(), ApiError> {
-        let bytes = postcard::to_stdvec(&claim).map_err(NodeError::from)?.len();
+    ) -> Result<(), NodeError> {
+        let bytes = postcard::to_stdvec(&claim)?.len();
         let key = (job_id, miner, parent);
         if let Some(existing) = self.entries.get(&key) {
             let new_total = self
                 .total_bytes
                 .saturating_sub(existing.bytes)
                 .checked_add(bytes)
-                .ok_or_else(|| ApiError::capacity("work pool capacity exceeded"))?;
+                .ok_or_else(|| NodeError::Capacity("work pool capacity exceeded".into()))?;
             if new_total > MAX_WORK_POOL_BYTES {
-                return Err(ApiError::capacity("work mempool byte budget is full"));
+                return Err(NodeError::Capacity(
+                    "work mempool byte budget is full".into(),
+                ));
             }
             self.total_bytes = new_total;
             self.entries.insert(key, WorkEntry { claim, bytes });
             return Ok(());
         }
         if self.entries.len() >= MAX_MEMPOOL_ITEMS {
-            return Err(ApiError::capacity("work mempool is full"));
+            return Err(NodeError::Capacity("work mempool is full".into()));
         }
         let new_total = self
             .total_bytes
             .checked_add(bytes)
-            .ok_or_else(|| ApiError::capacity("work pool capacity exceeded"))?;
+            .ok_or_else(|| NodeError::Capacity("work pool capacity exceeded".into()))?;
         if new_total > MAX_WORK_POOL_BYTES {
-            return Err(ApiError::capacity("work mempool byte budget is full"));
+            return Err(NodeError::Capacity(
+                "work mempool byte budget is full".into(),
+            ));
         }
         self.total_bytes = new_total;
         self.entries.insert(key, WorkEntry { claim, bytes });
@@ -546,6 +556,7 @@ struct NodeInner {
     rpc_rate_limit_per_minute: u32,
     rpc_timeout: Duration,
     rpc_max_concurrent_requests: usize,
+    blocking_semaphore: Arc<Semaphore>,
     trusted_proxy_ips: Vec<IpAddr>,
     rate_windows: Mutex<BTreeMap<IpAddr, RateWindow>>,
     metrics: Metrics,
@@ -605,6 +616,7 @@ impl Node {
                 rpc_rate_limit_per_minute: config.rpc_rate_limit_per_minute,
                 rpc_timeout: Duration::from_secs(config.rpc_timeout_seconds),
                 rpc_max_concurrent_requests: config.rpc_max_concurrent_requests,
+                blocking_semaphore: Arc::new(Semaphore::new(config.rpc_max_concurrent_requests)),
                 trusted_proxy_ips: config.trusted_proxy_ips.clone(),
                 rate_windows: Mutex::new(BTreeMap::new()),
                 metrics: Metrics::default(),
@@ -647,6 +659,8 @@ impl Node {
             .route("/metrics", get(metrics))
             .route("/v1/status", get(status))
             .route("/v1/accounts/{address}", get(account))
+            .route("/v1/accounts/{address}/pending", get(account_pending))
+            .route("/v1/transactions/{id}/status", get(transaction_status))
             .route("/v1/blocks/{height}", get(block_at))
             .route("/v1/explorer/blocks/{height}", get(block_summary))
             .route("/v1/jobs", get(pending_jobs))
@@ -753,9 +767,17 @@ impl Node {
             .iter()
             .map(Transaction::id)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut chain = self.lock_chain()?;
-        let mut staged = chain.clone();
+        // Verify proofs and signatures on a cheap pointer-shared snapshot without holding the chain lock.
+        let (expected_tip, mut staged) = {
+            let chain = self.lock_chain()?;
+            (chain.tip(), chain.clone())
+        };
         let hash = staged.add_block(block.clone())?;
+
+        let mut chain = self.lock_chain()?;
+        if chain.tip() != expected_tip {
+            return Err(NodeError::Chain(ChainError::InvalidParent));
+        }
         let mut store = self.lock_store()?;
         store.append_blocks(&[block])?;
         *chain = staged;
@@ -784,10 +806,13 @@ impl Node {
             validate_future_timestamp(block.timestamp)?;
             validate_block_wire_size(block)?;
         }
-        let snapshot = self.lock_chain()?.clone();
-        if snapshot.tip() != expected_local_tip {
-            return Ok(false);
-        }
+        let snapshot = {
+            let chain = self.lock_chain()?;
+            if chain.tip() != expected_local_tip {
+                return Ok(false);
+            }
+            chain.clone()
+        };
         let Some(candidate) = snapshot.validate_candidate_suffix(
             common_height,
             suffix.clone(),
@@ -828,15 +853,21 @@ impl Node {
         for id in &included_transactions {
             transactions.remove(id);
         }
+        let mut displaced_txs = Vec::new();
         for block in displaced {
-            for tx in block.transactions {
-                let id = tx.id()?;
-                if !included_transactions.contains(&id)
-                    && chain.validate_transaction(&tx).is_ok()
-                    && !transactions.has_pending_nonce_conflict(id, &tx)
-                {
-                    let _ = transactions.insert(id, tx);
-                }
+            for tx in &block.transactions {
+                displaced_txs.push(tx.clone());
+            }
+        }
+        displaced_txs.sort_by_key(|tx| (tx.sender(), tx.nonce()));
+        for tx in displaced_txs {
+            let id = tx.id()?;
+            if !included_transactions.contains(&id)
+                && !transactions.contains_key(&id)
+                && !transactions.has_pending_nonce_conflict(id, &tx)
+                && validate_pending_nonce_chain(&chain, &transactions, &tx).is_ok()
+            {
+                let _ = transactions.insert(id, tx);
             }
         }
         transactions.revalidate(&chain);
@@ -860,10 +891,28 @@ impl Node {
     }
 
     async fn broadcast_block(&self, block: &Block) {
+        let Ok(payload) = serde_json::to_vec(block) else {
+            return;
+        };
+        self.broadcast_json_bytes("/v1/blocks", Bytes::from(payload), true)
+            .await;
+    }
+
+    async fn broadcast_transaction(&self, transaction: &Transaction) {
+        let Ok(payload) = serde_json::to_vec(transaction) else {
+            return;
+        };
+        self.broadcast_json_bytes("/v1/transactions", Bytes::from(payload), false)
+            .await;
+    }
+
+    async fn broadcast_json_bytes(&self, path: &str, payload: Bytes, warn_on_error: bool) {
         let peers = match self.inner.peers.read() {
             Ok(peers) => peers.clone(),
             Err(_) => {
-                warn!("peer lock poisoned; block was not broadcast");
+                if warn_on_error {
+                    warn!("peer lock poisoned; payload was not broadcast");
+                }
                 return;
             }
         };
@@ -872,40 +921,24 @@ impl Node {
             if peer == self.inner.public_url {
                 continue;
             }
-            let client = self.inner.client.clone();
-            let block = block.clone();
-            set.spawn(async move {
-                if let Err(error) = client
-                    .post(format!("{peer}/v1/blocks"))
-                    .json(&block)
-                    .send()
-                    .await
-                {
-                    warn!(%peer, %error, "failed to broadcast block");
-                }
-            });
-        }
-        while set.join_next().await.is_some() {}
-    }
-
-    async fn broadcast_transaction(&self, transaction: &Transaction) {
-        let peers = match self.inner.peers.read() {
-            Ok(peers) => peers.clone(),
-            Err(_) => return,
-        };
-        let mut set = tokio::task::JoinSet::new();
-        for peer in peers {
-            if peer == self.inner.public_url {
-                continue;
+            while set.len() >= MAX_CONCURRENT_GOSSIP {
+                let _ = set.join_next().await;
             }
             let client = self.inner.client.clone();
-            let transaction = transaction.clone();
+            let body = payload.clone();
+            let url = format!("{peer}{path}");
             set.spawn(async move {
-                let _ = client
-                    .post(format!("{peer}/v1/transactions"))
-                    .json(&transaction)
+                let result = client
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body)
                     .send()
                     .await;
+                if warn_on_error {
+                    if let Err(error) = result {
+                        warn!(%peer, %error, "failed to broadcast block");
+                    }
+                }
             });
         }
         while set.join_next().await.is_some() {}
@@ -934,14 +967,13 @@ impl Node {
             else {
                 continue;
             };
-            let (local_height, local_tip, local_chain_id, local_genesis, local_blocks, max_reorg) =
+            let (local_height, local_tip, local_chain_id, local_genesis, max_reorg) =
                 match self.lock_chain() {
                     Ok(chain) => (
                         chain.height(),
                         chain.tip(),
                         chain.chain_id(),
                         chain.genesis_hash(),
-                        chain.blocks().to_vec(),
                         chain.max_reorg_depth(),
                     ),
                     Err(_) => return,
@@ -956,6 +988,7 @@ impl Node {
             let min_common = local_height.saturating_sub(max_reorg);
             let mut common_height = local_height;
             let mut cached_blocks: BTreeMap<u64, Block> = BTreeMap::new();
+            let mut batch_bytes = 0usize;
             while common_height > 0 {
                 let Ok(response) = self
                     .inner
@@ -966,12 +999,25 @@ impl Node {
                 else {
                     break;
                 };
-                let Ok(remote_block) =
-                    read_bounded_json::<Block>(response, MAX_BLOCK_JSON_BYTES).await
+                let Ok((remote_block, bytes)) =
+                    read_bounded_json_sized::<Block>(response, MAX_BLOCK_JSON_BYTES).await
                 else {
                     break;
                 };
-                if local_blocks.get((common_height - 1) as usize) == Some(&remote_block) {
+                let matches_local = self
+                    .lock_chain()
+                    .ok()
+                    .and_then(|chain| {
+                        chain
+                            .block_at(common_height)
+                            .map(|local| local.as_ref() == &remote_block)
+                    })
+                    .unwrap_or(false);
+                if matches_local {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(bytes);
+                if batch_bytes > MAX_SYNC_BATCH_BYTES {
                     break;
                 }
                 cached_blocks.insert(common_height, remote_block);
@@ -985,36 +1031,88 @@ impl Node {
                 warn!(%peer, "peer branch exceeds local max_reorg_depth");
                 continue;
             }
+            let target_end = remote
+                .height
+                .min(common_height.saturating_add(MAX_SYNC_BATCH_BLOCKS));
+            let mut candidate = match self.lock_chain() {
+                Ok(chain) => match chain.prefix_clone(common_height) {
+                    Ok(prefix) => prefix,
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            };
             let mut suffix = Vec::new();
-            let mut fetch_ok = true;
-            for height in (common_height + 1)..=remote.height {
-                if let Some(block) = cached_blocks.remove(&height) {
-                    suffix.push(block);
-                    continue;
+            let mut valid_batch = true;
+            let mut candidate_tip = candidate.tip();
+            let mut candidate_height = candidate.height();
+            for height in (common_height + 1)..=target_end {
+                let block = if let Some(cached) = cached_blocks.remove(&height) {
+                    cached
+                } else {
+                    let Ok(response) = self
+                        .inner
+                        .client
+                        .get(format!("{peer}/v1/blocks/{height}"))
+                        .send()
+                        .await
+                    else {
+                        valid_batch = false;
+                        break;
+                    };
+                    let Ok((block, bytes)) =
+                        read_bounded_json_sized::<Block>(response, MAX_BLOCK_JSON_BYTES).await
+                    else {
+                        valid_batch = false;
+                        break;
+                    };
+                    batch_bytes = batch_bytes.saturating_add(bytes);
+                    if batch_bytes > MAX_SYNC_BATCH_BYTES {
+                        break;
+                    }
+                    block
+                };
+                if validate_future_timestamp(block.timestamp).is_err()
+                    || validate_block_wire_size(&block).is_err()
+                {
+                    valid_batch = false;
+                    break;
                 }
-                let Ok(response) = self
-                    .inner
-                    .client
-                    .get(format!("{peer}/v1/blocks/{height}"))
-                    .send()
-                    .await
-                else {
-                    fetch_ok = false;
-                    break;
+                let verify_block = block.clone();
+                let (next_candidate, verify_ok) = match task::spawn_blocking(move || {
+                    let ok = candidate.add_block(verify_block).is_ok();
+                    (candidate, ok)
+                })
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        valid_batch = false;
+                        break;
+                    }
                 };
-                let Ok(block) = read_bounded_json::<Block>(response, MAX_BLOCK_JSON_BYTES).await
-                else {
-                    fetch_ok = false;
+                candidate = next_candidate;
+                if !verify_ok {
+                    valid_batch = false;
                     break;
-                };
+                }
+                candidate_tip = candidate.tip();
+                candidate_height = candidate.height();
                 suffix.push(block);
             }
-            if !fetch_ok || suffix.is_empty() {
+            if !valid_batch || suffix.is_empty() || candidate_height <= local_height {
                 continue;
             }
+            let expected_tip = if candidate_height == remote.height {
+                remote.tip
+            } else {
+                candidate_tip
+            };
             let node = self.clone();
-            let expected_tip = remote.tip;
+            let Ok(_permit) = self.inner.blocking_semaphore.clone().acquire_owned().await else {
+                continue;
+            };
             let result = task::spawn_blocking(move || {
+                let _permit = _permit;
                 node.accept_branch_suffix(local_tip, common_height, suffix, expected_tip)
             })
             .await;
@@ -1113,8 +1211,9 @@ async fn health() -> StatusCode {
 }
 
 async fn metrics(State(node): State<Node>) -> Result<impl IntoResponse, ApiError> {
-    let body = run_blocking(move || {
-        let chain = node.lock_chain()?;
+    let body_node = node.clone();
+    let body = run_blocking(&node, move || {
+        let chain = body_node.lock_chain()?;
         Ok(format!(
             concat!(
                 "# TYPE nexus_gold_height gauge\n",
@@ -1138,22 +1237,38 @@ async fn metrics(State(node): State<Node>) -> Result<impl IntoResponse, ApiError
             ),
             chain.height(),
             chain.total_supply(),
-            node.inner.metrics.accepted_blocks.load(Ordering::Relaxed),
-            node.inner
+            body_node
+                .inner
+                .metrics
+                .accepted_blocks
+                .load(Ordering::Relaxed),
+            body_node
+                .inner
                 .metrics
                 .accepted_transactions
                 .load(Ordering::Relaxed),
-            node.inner
+            body_node
+                .inner
                 .metrics
                 .rejected_transactions
                 .load(Ordering::Relaxed),
-            node.inner.metrics.accepted_work.load(Ordering::Relaxed),
-            node.inner.metrics.rejected_work.load(Ordering::Relaxed),
-            node.inner
+            body_node
+                .inner
+                .metrics
+                .accepted_work
+                .load(Ordering::Relaxed),
+            body_node
+                .inner
+                .metrics
+                .rejected_work
+                .load(Ordering::Relaxed),
+            body_node
+                .inner
                 .metrics
                 .authentication_failures
                 .load(Ordering::Relaxed),
-            node.inner
+            body_node
+                .inner
                 .metrics
                 .rate_limited_requests
                 .load(Ordering::Relaxed),
@@ -1185,8 +1300,9 @@ pub struct StatusResponse {
 }
 
 async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
-    let response = run_blocking(move || {
-        let chain = node.lock_chain()?;
+    let query_node = node.clone();
+    let response = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
         Ok(StatusResponse {
             chain_id: chain.chain_id(),
             genesis_hash: chain.genesis_hash(),
@@ -1194,16 +1310,16 @@ async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
             finalized_height: chain.height().saturating_sub(chain.max_reorg_depth()),
             tip: chain.tip(),
             total_supply: chain.total_supply(),
-            pending_transactions: node.lock_transactions()?.len(),
-            pending_work: node.lock_work()?.len(),
-            peers: node
+            pending_transactions: query_node.lock_transactions()?.len(),
+            pending_work: query_node.lock_work()?.len(),
+            peers: query_node
                 .inner
                 .peers
                 .read()
                 .map_err(|_| NodeError::Internal("peer lock poisoned".into()))?
                 .len(),
-            admin_auth_enabled: node.inner.admin_token_hash.is_some(),
-            rpc_rate_limit_per_minute: node.inner.rpc_rate_limit_per_minute,
+            admin_auth_enabled: query_node.inner.admin_token_hash.is_some(),
+            rpc_rate_limit_per_minute: query_node.inner.rpc_rate_limit_per_minute,
         })
     })
     .await?;
@@ -1222,12 +1338,100 @@ async fn account(
     AxumPath(address): AxumPath<String>,
 ) -> ApiResult<AccountResponse> {
     let parsed = parse_address(&address)?;
-    let response = run_blocking(move || {
-        let chain = node.lock_chain()?;
+    let query_node = node.clone();
+    let response = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
         Ok(AccountResponse {
             address: hex::encode(parsed.0),
             balance: chain.balance(parsed),
             next_nonce: chain.next_nonce(parsed),
+        })
+    })
+    .await?;
+    Ok(Json(response))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AccountPendingResponse {
+    pub address: String,
+    pub confirmed_balance: u64,
+    pub confirmed_next_nonce: u64,
+    pub pending_nonces: Vec<u64>,
+    pub next_available_nonce: u64,
+    pub has_pending_transactions: bool,
+}
+
+async fn account_pending(
+    State(node): State<Node>,
+    AxumPath(address): AxumPath<String>,
+) -> ApiResult<AccountPendingResponse> {
+    let parsed = parse_address(&address)?;
+    let query_node = node.clone();
+    let response = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
+        let confirmed_balance = chain.balance(parsed);
+        let confirmed_next_nonce = chain.next_nonce(parsed);
+        drop(chain);
+        let transactions = query_node.lock_transactions()?;
+        let mut pending_nonces: Vec<u64> = transactions
+            .values()
+            .filter(|tx| tx.sender() == parsed)
+            .map(Transaction::nonce)
+            .collect();
+        pending_nonces.sort_unstable();
+        pending_nonces.dedup();
+        let mut next_available_nonce = confirmed_next_nonce;
+        for &nonce in &pending_nonces {
+            if nonce == next_available_nonce {
+                next_available_nonce = next_available_nonce.saturating_add(1);
+            }
+        }
+        Ok(AccountPendingResponse {
+            address: hex::encode(parsed.0),
+            confirmed_balance,
+            confirmed_next_nonce,
+            has_pending_transactions: !pending_nonces.is_empty(),
+            pending_nonces,
+            next_available_nonce,
+        })
+    })
+    .await?;
+    Ok(Json(response))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TransactionStatusResponse {
+    pub id: Hash,
+    pub status: &'static str,
+    pub height: Option<u64>,
+}
+
+async fn transaction_status(
+    State(node): State<Node>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<TransactionStatusResponse> {
+    let id = parse_hash(&id)?;
+    let query_node = node.clone();
+    let response = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
+        if let Some(height) = chain.confirmed_transaction_height(id) {
+            return Ok(TransactionStatusResponse {
+                id,
+                status: "confirmed",
+                height: Some(height),
+            });
+        }
+        drop(chain);
+        let transactions = query_node.lock_transactions()?;
+        let status = if transactions.contains_key(&id) {
+            "pending"
+        } else {
+            "unknown"
+        };
+        Ok(TransactionStatusResponse {
+            id,
+            status,
+            height: None,
         })
     })
     .await?;
@@ -1240,9 +1444,10 @@ async fn block_at(State(node): State<Node>, AxumPath(height): AxumPath<u64>) -> 
             "genesis is represented by configuration",
         ));
     }
-    let block = run_blocking(move || {
-        let chain = node.lock_chain()?;
-        Ok(chain.blocks().get((height - 1) as usize).cloned())
+    let query_node = node.clone();
+    let block = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
+        Ok(chain.block_at(height).map(|arc| (**arc).clone()))
     })
     .await?
     .ok_or_else(|| ApiError::not_found("block not found"))?;
@@ -1291,9 +1496,10 @@ async fn block_summary(
             "genesis is represented by configuration",
         ));
     }
-    let summary = run_blocking(move || {
-        let chain = node.lock_chain()?;
-        let Some(block) = chain.blocks().get((height - 1) as usize) else {
+    let query_node = node.clone();
+    let summary = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
+        let Some(block) = chain.block_at(height) else {
             return Ok(None);
         };
         let transactions = block
@@ -1364,22 +1570,8 @@ pub struct JobSummary {
 }
 
 async fn pending_jobs(State(node): State<Node>) -> ApiResult<Vec<JobSummary>> {
-    let summaries = run_blocking(move || {
-        let jobs = available_jobs(&node)?;
-        Ok(jobs
-            .into_iter()
-            .map(|pending| JobSummary {
-                id: pending.id,
-                owner: hex::encode(pending.owner.0),
-                bounty: pending.bounty,
-                program_hash: pending.job.program_hash(),
-                program_bytes: pending.job.program.len(),
-                public_input_bytes: pending.job.public_input.len(),
-                exit_code: pending.job.exit_code,
-            })
-            .collect())
-    })
-    .await?;
+    let query_node = node.clone();
+    let summaries = run_blocking(&node, move || available_job_summaries(&query_node)).await?;
     Ok(Json(summaries))
 }
 
@@ -1388,36 +1580,68 @@ async fn pending_job(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<PendingJobInfo> {
     let id = parse_hash(&id)?;
-    let pending = run_blocking(move || {
-        Ok(available_jobs(&node)?
-            .into_iter()
-            .find(|pending| pending.id == id))
-    })
-    .await?
-    .ok_or_else(|| ApiError::not_found("job not found"))?;
+    let query_node = node.clone();
+    let pending = run_blocking(&node, move || find_pending_job_info(&query_node, id))
+        .await?
+        .ok_or_else(|| ApiError::not_found("job not found"))?;
     Ok(Json(pending))
 }
 
-fn available_jobs(node: &Node) -> Result<Vec<PendingJobInfo>, NodeError> {
+fn available_job_summaries(node: &Node) -> Result<Vec<JobSummary>, NodeError> {
     let chain = node.lock_chain()?;
-    let mut jobs = chain.pending_jobs();
+    let mut summaries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for meta in chain.pending_job_summaries() {
+        seen.insert(meta.id);
+        summaries.push(JobSummary {
+            id: meta.id,
+            owner: hex::encode(meta.owner.0),
+            bounty: meta.bounty,
+            program_hash: meta.program_hash,
+            program_bytes: meta.program_bytes,
+            public_input_bytes: meta.public_input_bytes,
+            exit_code: meta.exit_code,
+        });
+    }
+    drop(chain);
     let transactions = node.lock_transactions()?;
-    for transaction in transactions.values() {
-        let Transaction::PublishJob { payload, .. } = transaction else {
-            continue;
-        };
-        let id = transaction.id()?;
-        if jobs.iter().any(|pending| pending.id == id) {
+    for (id, transaction) in &transactions.entries {
+        if seen.contains(id) {
             continue;
         }
-        jobs.push(PendingJobInfo {
+        let Transaction::PublishJob { payload, .. } = &transaction.transaction else {
+            continue;
+        };
+        summaries.push(JobSummary {
+            id: *id,
+            owner: hex::encode(payload.sender.0),
+            bounty: payload.bounty,
+            program_hash: payload.job.program_hash(),
+            program_bytes: payload.job.program.len(),
+            public_input_bytes: payload.job.public_input.len(),
+            exit_code: payload.job.exit_code,
+        });
+    }
+    Ok(summaries)
+}
+
+fn find_pending_job_info(node: &Node, id: Hash) -> Result<Option<PendingJobInfo>, NodeError> {
+    {
+        let chain = node.lock_chain()?;
+        if let Some(info) = chain.pending_job_info(id) {
+            return Ok(Some(info));
+        }
+    }
+    let transactions = node.lock_transactions()?;
+    Ok(match transactions.get(&id) {
+        Some(Transaction::PublishJob { payload, .. }) => Some(PendingJobInfo {
             id,
             owner: payload.sender,
             job: payload.job.clone(),
             bounty: payload.bounty,
-        });
-    }
-    Ok(jobs)
+        }),
+        _ => None,
+    })
 }
 
 fn find_job_for_work(
@@ -1456,10 +1680,11 @@ async fn submit_transaction(
 ) -> ApiResult<HashResponse> {
     let relay_node = node.clone();
     let relay_tx = transaction.clone();
-    let outcome = run_blocking(move || {
+    let query_node = node.clone();
+    let outcome = run_blocking(&node, move || {
         let id = transaction.id()?;
-        let chain = node.lock_chain()?;
-        let transactions = node.lock_transactions()?;
+        let chain = query_node.lock_chain()?;
+        let transactions = query_node.lock_transactions()?;
         if transactions.contains_key(&id) {
             return Ok(InsertOutcome::Duplicate(id));
         }
@@ -1471,19 +1696,20 @@ async fn submit_transaction(
         if let Err(error) = chain.validate_transaction(&transaction) {
             let mut valid_pending_chain = false;
             if matches!(error, ChainError::InvalidNonce { .. }) {
-                let transactions = node.lock_transactions()?;
+                let transactions = query_node.lock_transactions()?;
                 valid_pending_chain =
                     validate_pending_nonce_chain(&chain, &transactions, &transaction).is_ok();
             }
             if !valid_pending_chain {
-                node.inner
+                query_node
+                    .inner
                     .metrics
                     .rejected_transactions
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(error.into());
             }
         }
-        let mut transactions = node.lock_transactions()?;
+        let mut transactions = query_node.lock_transactions()?;
         if transactions.contains_key(&id) {
             return Ok(InsertOutcome::Duplicate(id));
         }
@@ -1492,7 +1718,8 @@ async fn submit_transaction(
         }
         match transactions.insert(id, transaction) {
             Ok(_) => {
-                node.inner
+                query_node
+                    .inner
                     .metrics
                     .accepted_transactions
                     .fetch_add(1, Ordering::Relaxed);
@@ -1577,12 +1804,14 @@ async fn submit_work(
         proof: request.proof,
     };
     let job_id = claim.job_id;
-    let hash = run_blocking(move || {
+    let query_node = node.clone();
+    let hash = run_blocking(&node, move || {
         let (job, context, verifier) = {
-            let chain = node.lock_chain()?;
-            let transactions = node.lock_transactions()?;
+            let chain = query_node.lock_chain()?;
+            let transactions = query_node.lock_transactions()?;
             let Some(job) = find_job_for_work(&chain, &transactions, job_id) else {
-                node.inner
+                query_node
+                    .inner
                     .metrics
                     .rejected_work
                     .fetch_add(1, Ordering::Relaxed);
@@ -1593,7 +1822,8 @@ async fn submit_work(
             (job, context, verifier)
         };
         if let Err(error) = verifier.verify(&job, &claim, context) {
-            node.inner
+            query_node
+                .inner
                 .metrics
                 .rejected_work
                 .fetch_add(1, Ordering::Relaxed);
@@ -1601,10 +1831,10 @@ async fn submit_work(
                 error.to_string(),
             )));
         }
-        let mut work = node.lock_work()?;
-        work.insert(job_id, miner, context.parent, claim)
-            .map_err(|error| NodeError::Configuration(error.message))?;
-        node.inner
+        let mut work = query_node.lock_work()?;
+        work.insert(job_id, miner, context.parent, claim)?;
+        query_node
+            .inner
             .metrics
             .accepted_work
             .fetch_add(1, Ordering::Relaxed);
@@ -1633,11 +1863,12 @@ async fn mempool(
         .limit
         .unwrap_or(MAX_MEMPOOL_RESPONSE_ITEMS)
         .min(MAX_MEMPOOL_RESPONSE_ITEMS);
-    let response = run_blocking(move || {
+    let query_node = node.clone();
+    let response = run_blocking(&node, move || {
         let mut transactions = Vec::new();
         let mut used_bytes = 0usize;
         {
-            let pool = node.lock_transactions()?;
+            let pool = query_node.lock_transactions()?;
             for entry in pool.entries.values().take(limit) {
                 if used_bytes.saturating_add(entry.bytes) > MAX_MEMPOOL_RESPONSE_BYTES {
                     break;
@@ -1648,7 +1879,7 @@ async fn mempool(
         }
         let mut work = Vec::new();
         {
-            let pool = node.lock_work()?;
+            let pool = query_node.lock_work()?;
             for entry in pool.entries.values().take(limit) {
                 if used_bytes.saturating_add(entry.bytes) > MAX_MEMPOOL_RESPONSE_BYTES {
                     break;
@@ -1682,7 +1913,7 @@ async fn mine(
         .as_secs();
     let requested_timestamp = request.timestamp;
     let blocking_node = node.clone();
-    let (hash, block) = run_blocking(move || {
+    let (hash, block) = run_blocking(&node, move || {
         let block = blocking_node.assemble_block(miner, requested_timestamp, now)?;
         let hash = blocking_node.accept_block(block.clone())?;
         Ok((hash, block))
@@ -1698,7 +1929,7 @@ async fn submit_block(
 ) -> ApiResult<HashResponse> {
     let blocking_node = node.clone();
     let accepted = block.clone();
-    let hash = run_blocking(move || blocking_node.accept_block(accepted)).await?;
+    let hash = run_blocking(&node, move || blocking_node.accept_block(accepted)).await?;
     node.spawn_broadcast_block(block);
     Ok(Json(HashResponse { hash }))
 }
@@ -1864,28 +2095,132 @@ impl Node {
         now: u64,
     ) -> Result<Block, NodeError> {
         let chain = self.lock_chain()?;
-        let parent_timestamp = chain.blocks().last().map_or(0, |block| block.timestamp);
+        let parent_timestamp = chain.last_block().map_or(0, |block| block.timestamp);
         let timestamp =
             requested_timestamp.unwrap_or_else(|| now.max(parent_timestamp.saturating_add(1)));
         let tip = chain.tip();
         let height = chain.height() + 1;
 
-        let mut selected_transactions = Vec::new();
-        let mut by_sender: BTreeMap<Address, Vec<Transaction>> = BTreeMap::new();
+        let mut by_sender: BTreeMap<Address, Vec<(Hash, Transaction)>> = BTreeMap::new();
         {
             let transactions = self.lock_transactions()?;
-            for tx in transactions.values() {
-                by_sender.entry(tx.sender()).or_default().push(tx.clone());
+            for (id, entry) in &transactions.entries {
+                by_sender
+                    .entry(entry.transaction.sender())
+                    .or_default()
+                    .push((*id, entry.transaction.clone()));
             }
         }
-        let mut included_jobs = BTreeSet::new();
+        for list in by_sender.values_mut() {
+            list.sort_by_key(|(_, tx)| tx.nonce());
+        }
+
+        let mut selected_transactions = Vec::new();
+        let mut selected_ids = BTreeSet::new();
+        let mut sender_state: BTreeMap<Address, (u64, u64)> = BTreeMap::new();
         let mut total_postcard_bytes = 256usize;
         let mut total_json_bytes = 512usize;
-        for (sender, mut list) in by_sender {
-            list.sort_by_key(Transaction::nonce);
-            let mut expected_nonce = chain.next_nonce(sender);
-            let mut available = chain.balance(sender);
-            for tx in list {
+
+        // Reserve space for one mandatory verified miner-bound work claim and its job dependencies first.
+        let selected_work = {
+            let work = self.lock_work()?;
+            let mut chosen = Vec::new();
+            for ((job_id, entry_miner, parent), entry) in &work.entries {
+                if *entry_miner != miner || *parent != tip {
+                    continue;
+                }
+                let claim_postcard = postcard::to_stdvec(&entry.claim)?.len();
+                let claim_json = serde_json::to_vec(&entry.claim)?.len();
+                if total_postcard_bytes + claim_postcard > MAX_BLOCK_BYTES
+                    || total_json_bytes + claim_json > MAX_BLOCK_JSON_BYTES
+                {
+                    continue;
+                }
+                if chain.pending_job(*job_id).is_some() {
+                    total_postcard_bytes += claim_postcard;
+                    total_json_bytes += claim_json;
+                    chosen.push(entry.claim.clone());
+                    break;
+                }
+                // Job is still in mempool: reserve its PublishJob tx and any prerequisite nonces from that sender.
+                let Some((sender, target_nonce)) = by_sender.iter().find_map(|(sender, list)| {
+                    list.iter()
+                        .find(|(id, tx)| {
+                            id == job_id && matches!(tx, Transaction::PublishJob { .. })
+                        })
+                        .map(|(_, tx)| (*sender, tx.nonce()))
+                }) else {
+                    continue;
+                };
+                let mut expected_nonce = chain.next_nonce(sender);
+                let mut available = chain.balance(sender);
+                let mut prereq_txs = Vec::new();
+                let mut extra_postcard = claim_postcard;
+                let mut extra_json = claim_json;
+                let mut ok = true;
+                for (tx_id, tx) in &by_sender[&sender] {
+                    if tx.nonce() > target_nonce {
+                        break;
+                    }
+                    if tx.nonce() != expected_nonce {
+                        ok = false;
+                        break;
+                    }
+                    let Ok(cost) = transaction_cost(tx) else {
+                        ok = false;
+                        break;
+                    };
+                    if available < cost {
+                        ok = false;
+                        break;
+                    }
+                    let tx_postcard = postcard::to_stdvec(tx)?.len();
+                    let tx_json = serde_json::to_vec(tx)?.len();
+                    extra_postcard += tx_postcard;
+                    extra_json += tx_json;
+                    if total_postcard_bytes + extra_postcard > MAX_BLOCK_BYTES
+                        || total_json_bytes + extra_json > MAX_BLOCK_JSON_BYTES
+                    {
+                        ok = false;
+                        break;
+                    }
+                    available -= cost;
+                    expected_nonce = match expected_nonce.checked_add(1) {
+                        Some(next) => next,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    prereq_txs.push((*tx_id, tx.clone()));
+                }
+                if ok && expected_nonce > target_nonce {
+                    total_postcard_bytes += extra_postcard;
+                    total_json_bytes += extra_json;
+                    sender_state.insert(sender, (expected_nonce, available));
+                    for (tx_id, tx) in prereq_txs {
+                        selected_ids.insert(tx_id);
+                        selected_transactions.push(tx);
+                    }
+                    chosen.push(entry.claim.clone());
+                    break;
+                }
+            }
+            chosen
+        };
+
+        for (sender, list) in by_sender {
+            let (mut expected_nonce, mut available) = sender_state
+                .get(&sender)
+                .copied()
+                .unwrap_or_else(|| (chain.next_nonce(sender), chain.balance(sender)));
+            for (id, tx) in list {
+                if selected_ids.contains(&id) {
+                    continue;
+                }
+                if tx.nonce() < expected_nonce {
+                    continue;
+                }
                 if tx.nonce() != expected_nonce {
                     break;
                 }
@@ -1902,9 +2237,6 @@ impl Node {
                 {
                     break;
                 }
-                if let Transaction::PublishJob { .. } = &tx {
-                    included_jobs.insert(tx.id()?);
-                }
                 available -= cost;
                 expected_nonce = match expected_nonce.checked_add(1) {
                     Some(next) => next,
@@ -1915,32 +2247,6 @@ impl Node {
                 selected_transactions.push(tx);
             }
         }
-
-        let selected_work = {
-            let work = self.lock_work()?;
-            work.entries
-                .iter()
-                .filter_map(|((job_id, entry_miner, parent), entry)| {
-                    if *entry_miner != miner || *parent != tip {
-                        return None;
-                    }
-                    let job_available =
-                        chain.pending_job(*job_id).is_some() || included_jobs.contains(job_id);
-                    if !job_available {
-                        return None;
-                    }
-                    let claim_postcard = postcard::to_stdvec(&entry.claim).ok()?.len();
-                    let claim_json = serde_json::to_vec(&entry.claim).ok()?.len();
-                    if total_postcard_bytes + claim_postcard > MAX_BLOCK_BYTES
-                        || total_json_bytes + claim_json > MAX_BLOCK_JSON_BYTES
-                    {
-                        return None;
-                    }
-                    Some(entry.claim.clone())
-                })
-                .take(1)
-                .collect::<Vec<_>>()
-        };
 
         let block = Block::new(
             height,
@@ -1956,21 +2262,32 @@ impl Node {
 }
 
 async fn run_blocking<T: Send + 'static>(
+    node: &Node,
     operation: impl FnOnce() -> Result<T, NodeError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    task::spawn_blocking(operation)
+    let permit = node
+        .inner
+        .blocking_semaphore
+        .clone()
+        .acquire_owned()
         .await
-        .map_err(|error| {
-            warn!(%error, "blocking node task failed");
-            ApiError::internal("internal node error")
-        })?
-        .map_err(ApiError::from)
+        .map_err(|_| ApiError::internal("node blocking semaphore closed"))?;
+    task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    .map_err(|error| {
+        warn!(%error, "blocking node task failed");
+        ApiError::internal("internal node error")
+    })?
+    .map_err(ApiError::from)
 }
 
-async fn read_bounded_json<T: DeserializeOwned>(
+async fn read_bounded_json_sized<T: DeserializeOwned>(
     mut response: reqwest::Response,
     max_bytes: usize,
-) -> Result<T, NodeError> {
+) -> Result<(T, usize), NodeError> {
     if !response.status().is_success() {
         return Err(NodeError::InvalidPeerChain(format!(
             "peer returned status {}",
@@ -1990,7 +2307,15 @@ async fn read_bounded_json<T: DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let len = bytes.len();
+    Ok((serde_json::from_slice(&bytes)?, len))
+}
+
+async fn read_bounded_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, NodeError> {
+    Ok(read_bounded_json_sized(response, max_bytes).await?.0)
 }
 
 fn validate_block_wire_size(block: &Block) -> Result<(), NodeError> {
@@ -2122,6 +2447,7 @@ impl From<NodeError> for ApiError {
             NodeError::Json(err) => Self::bad_request(err.to_string()),
             NodeError::Http(err) => Self::bad_request(err.to_string()),
             NodeError::BlockTooLarge(_) => Self::bad_request(error.to_string()),
+            NodeError::Capacity(message) => Self::capacity(message),
         }
     }
 }
@@ -2156,6 +2482,8 @@ pub enum NodeError {
     CorruptBlockLog(String),
     #[error("block is too large: {0} bytes")]
     BlockTooLarge(usize),
+    #[error("capacity exceeded: {0}")]
+    Capacity(String),
     #[error("invalid peer chain: {0}")]
     InvalidPeerChain(String),
     #[error("internal node error: {0}")]
@@ -2363,10 +2691,14 @@ mod tests {
             .unwrap()
             .insert(job_id, publication)
             .unwrap();
-        let available = available_jobs(&node).unwrap();
-        assert_eq!(available.len(), 1);
-        assert_eq!(available[0].id, job_id);
-        assert_eq!(available[0].job, job);
+        let summaries = available_job_summaries(&node).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, job_id);
+        let found = find_pending_job_info(&node, job_id).unwrap().unwrap();
+        assert_eq!(found.job, job);
+
+        let capacity_err = ApiError::from(NodeError::Capacity("work mempool is full".into()));
+        assert_eq!(capacity_err.status, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]

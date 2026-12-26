@@ -9,5 +9,7 @@
   "request_timeout_seconds": 60,
   "max_program_bytes": 67108864,
   "max_public_input_bytes": 16777216,
-  "max_private_input_bytes": 16777216
+  "max_private_input_bytes": 16777216,
+  "max_prove_seconds": 300,
+  "max_prove_memory_bytes": 2147483648
 }

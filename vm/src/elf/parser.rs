@@ -244,11 +244,21 @@ fn parse_segment_content(
         }
 
         // Calculate the offset within the segment for this word
-        let absolute_address = offset_in_segment + segment_physical_address;
+        let absolute_address = segment_physical_address
+            .checked_add(offset_in_segment)
+            .ok_or(ParserError::InvalidSegmentAddress)?;
+        let start =
+            usize::try_from(absolute_address).map_err(|_| ParserError::InvalidSegmentAddress)?;
+        let end = start
+            .checked_add(WORD_SIZE)
+            .ok_or(ParserError::InvalidSegmentAddress)?;
+        let word_bytes = data
+            .get(start..end)
+            .ok_or(ParserError::InvalidSegmentAddress)?;
 
         // Read the word from the file data
         let word = u32::from_le_bytes(
-            data[absolute_address as usize..(absolute_address + WORD_SIZE as u32) as usize]
+            word_bytes
                 .try_into()
                 .map_err(ParserError::WordDecodingFailed)?,
         );

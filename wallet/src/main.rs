@@ -65,7 +65,6 @@ enum Command {
 #[derive(Deserialize)]
 struct AccountResponse {
     balance: u64,
-    next_nonce: u64,
 }
 
 #[derive(Deserialize)]
@@ -75,8 +74,8 @@ struct StatusResponse {
 }
 
 #[derive(Deserialize)]
-struct MempoolResponse {
-    transactions: Vec<Transaction>,
+struct AccountPendingResponse {
+    next_available_nonce: u64,
 }
 
 #[derive(Deserialize)]
@@ -138,9 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let wallet = EncryptedWallet::load(wallet_path)?;
             let signing_key = unlock(&wallet)?;
             let address = wallet.address()?;
-            let account = fetch_account(&client, node, address).await?;
-            let nonce =
-                next_pending_aware_nonce(&client, node, address, account.next_nonce).await?;
+            let nonce = next_pending_aware_nonce(&client, node, address).await?;
             let transaction = Transaction::signed_transfer(
                 &signing_key,
                 expected_chain,
@@ -165,9 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let wallet = EncryptedWallet::load(wallet_path)?;
             let signing_key = unlock(&wallet)?;
             let address = wallet.address()?;
-            let account = fetch_account(&client, node, address).await?;
-            let nonce =
-                next_pending_aware_nonce(&client, node, address, account.next_nonce).await?;
+            let nonce = next_pending_aware_nonce(&client, node, address).await?;
             let transaction = Transaction::signed_job(
                 &signing_key,
                 expected_chain,
@@ -256,29 +251,16 @@ async fn next_pending_aware_nonce(
     client: &reqwest::Client,
     node: &str,
     address: Address,
-    confirmed_nonce: u64,
 ) -> Result<u64, Box<dyn std::error::Error>> {
     let response = client
-        .get(format!("{node}/v1/mempool?limit=200"))
+        .get(format!(
+            "{node}/v1/accounts/{}/pending",
+            hex::encode(address.0)
+        ))
         .send()
         .await?;
-    let mempool: MempoolResponse = decode_json_response(response).await?;
-    let mut next_nonce = confirmed_nonce;
-    let mut pending_nonces: Vec<u64> = mempool
-        .transactions
-        .into_iter()
-        .filter(|tx| tx.sender() == address)
-        .map(|tx| tx.nonce())
-        .collect();
-    pending_nonces.sort_unstable();
-    for nonce in pending_nonces {
-        if nonce == next_nonce {
-            next_nonce = next_nonce
-                .checked_add(1)
-                .ok_or("account nonce overflowed")?;
-        }
-    }
-    Ok(next_nonce)
+    let pending: AccountPendingResponse = decode_json_response(response).await?;
+    Ok(pending.next_available_nonce)
 }
 
 async fn submit<T: serde::Serialize + ?Sized>(

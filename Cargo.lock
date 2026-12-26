@@ -2817,6 +2817,7 @@ dependencies = [
  "axum",
  "clap",
  "hex",
+ "libc",
  "nexus-chain",
  "nexus-wallet",
  "reqwest",
@@ -2839,6 +2840,7 @@ version = "0.3.6"
 dependencies = [
  "clap",
  "hex",
+ "libc",
  "nexus-chain",
  "nexus-core 0.3.6",
  "nexus-wallet",

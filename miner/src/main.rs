@@ -1,15 +1,20 @@
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 use clap::Parser;
 use nexus_chain::{
-    Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, UsefulWorkVerifier, WorkClaim,
-    WorkContext,
+    Address, Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, UsefulWorkVerifier,
+    WorkClaim, WorkContext,
 };
 use nexus_wallet::EncryptedWallet;
 use reqwest::Client;
@@ -24,6 +29,16 @@ use tracing_subscriber::EnvFilter;
 struct Cli {
     #[arg(long, default_value = "nexus-miner.json")]
     config: PathBuf,
+    #[arg(long, hide = true)]
+    prove_worker: bool,
+}
+
+fn default_max_prove_seconds() -> u64 {
+    300
+}
+
+fn default_max_prove_memory_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -39,6 +54,10 @@ struct MinerConfig {
     max_program_bytes: usize,
     max_public_input_bytes: usize,
     max_private_input_bytes: usize,
+    #[serde(default = "default_max_prove_seconds")]
+    max_prove_seconds: u64,
+    #[serde(default = "default_max_prove_memory_bytes")]
+    max_prove_memory_bytes: u64,
     #[serde(default)]
     expected_genesis_hash: Option<String>,
 }
@@ -49,6 +68,7 @@ impl MinerConfig {
         if config.poll_interval_seconds == 0
             || config.failed_job_retry_seconds == 0
             || config.request_timeout_seconds == 0
+            || config.max_prove_seconds == 0
         {
             return Err(MinerError::Configuration(
                 "miner timeouts and intervals must be positive".into(),
@@ -64,6 +84,17 @@ impl MinerConfig {
         }
         Ok(config)
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct WorkerPayload {
+    pending: PendingJobInfo,
+    private_input: Vec<u8>,
+    chain_id: Hash,
+    genesis_hash: Hash,
+    parent: Hash,
+    miner: Address,
+    max_memory_bytes: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -105,12 +136,17 @@ struct Miner {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    if cli.prove_worker {
+        run_prove_worker()?;
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    let config = MinerConfig::from_path(Cli::parse().config)?;
+    let config = MinerConfig::from_path(cli.config)?;
     let wallet = EncryptedWallet::load(expand_home(&config.wallet_path)?)?;
     let miner_address = wallet.address()?;
     let admin_token = env::var(&config.admin_token_env).map_err(|_| {
@@ -165,6 +201,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Nexus Gold useful-work miner started"
     );
     let interval = Duration::from_secs(miner.config.poll_interval_seconds);
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             result = miner.mine_once() => {
@@ -172,12 +210,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     warn!(%error, "mining cycle failed");
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 info!("miner shutdown requested");
                 break;
             }
         }
-        time::sleep(interval).await;
+        tokio::select! {
+            _ = time::sleep(interval) => {}
+            _ = &mut shutdown => {
+                info!("miner shutdown requested");
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -205,30 +249,35 @@ impl Miner {
         let id = hex::encode(job.id.0);
         let pending: PendingJobInfo =
             get_json(&self.client, &format!("{}/v1/jobs/{id}", self.node_url)).await?;
-        self.validate_job_size(&pending)?;
-        let private_input = self.private_input(job.id)?;
-        let context = WorkContext {
+        if let Err(error) = self.validate_job_size(&pending) {
+            self.defer(job.id);
+            return Err(error);
+        }
+        let private_input = match self.private_input(job.id) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.defer(job.id);
+                return Err(error);
+            }
+        };
+        let payload = WorkerPayload {
+            pending,
+            private_input,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             parent: status.tip,
-            job_id: pending.id,
             miner: self.miner_address,
+            max_memory_bytes: self.config.max_prove_memory_bytes,
         };
-        let claim =
-            match task::spawn_blocking(move || prove_and_verify(pending, private_input, context))
-                .await
-            {
-                Ok(Ok(claim)) => claim,
-                Ok(Err(error)) => {
-                    self.defer(job.id);
-                    return Err(error);
-                }
-                Err(error) => {
-                    self.defer(job.id);
-                    return Err(MinerError::Task(error.to_string()));
-                }
-            };
-        post_json::<_, serde_json::Value>(
+        let max_prove_duration = Duration::from_secs(self.config.max_prove_seconds);
+        let claim = match run_bounded_prover(payload, max_prove_duration).await {
+            Ok(claim) => claim,
+            Err(error) => {
+                self.defer(job.id);
+                return Err(error);
+            }
+        };
+        if let Err(error) = post_json::<_, serde_json::Value>(
             &self.client,
             &format!("{}/v1/work", self.node_url),
             &SubmitWorkRequest {
@@ -239,8 +288,12 @@ impl Miner {
             },
             None,
         )
-        .await?;
-        post_json::<_, serde_json::Value>(
+        .await
+        {
+            self.defer(job.id);
+            return Err(error);
+        }
+        if let Err(error) = post_json::<_, serde_json::Value>(
             &self.client,
             &format!("{}/v1/mine", self.node_url),
             &MineRequest {
@@ -248,7 +301,11 @@ impl Miner {
             },
             Some(&self.admin_token),
         )
-        .await?;
+        .await
+        {
+            self.defer(job.id);
+            return Err(error);
+        }
         info!(job_id = %id, bounty = job.bounty, "proved job and mined block");
         self.failures.remove(&job.id);
         Ok(())
@@ -292,6 +349,104 @@ impl Miner {
         );
     }
 }
+
+async fn run_bounded_prover(
+    payload: WorkerPayload,
+    timeout: Duration,
+) -> Result<WorkClaim, MinerError> {
+    let exe = env::current_exe()?;
+    let input = serde_json::to_vec(&payload)?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let mut handle = task::spawn_blocking(move || -> Result<WorkClaim, MinerError> {
+        let mut child = Command::new(exe)
+            .arg("--prove-worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&input)?;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if worker_cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MinerError::Job(format!(
+                    "job proof worker exceeded {}s budget or was cancelled",
+                    timeout.as_secs()
+                )));
+            }
+            match child.try_wait()? {
+                Some(status) => {
+                    let mut stdout = Vec::new();
+                    if let Some(mut out) = child.stdout.take() {
+                        out.read_to_end(&mut stdout)?;
+                    }
+                    let mut stderr = Vec::new();
+                    if let Some(mut err) = child.stderr.take() {
+                        err.read_to_end(&mut stderr)?;
+                    }
+                    if !status.success() {
+                        return Err(MinerError::Job(format!(
+                            "proving worker failed ({status}): {}",
+                            String::from_utf8_lossy(&stderr).trim()
+                        )));
+                    }
+                    return Ok(serde_json::from_slice(&stdout)?);
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    });
+    match time::timeout(timeout + Duration::from_secs(2), &mut handle).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(MinerError::Task(error.to_string())),
+        Err(_) => {
+            cancelled.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Err(MinerError::Job(format!(
+                "job proof worker timed out after {} seconds",
+                timeout.as_secs()
+            )))
+        }
+    }
+}
+
+fn run_prove_worker() -> Result<(), Box<dyn std::error::Error>> {
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input)?;
+    let payload: WorkerPayload = serde_json::from_slice(&input)?;
+    apply_memory_limit(payload.max_memory_bytes);
+    let context = WorkContext {
+        chain_id: payload.chain_id,
+        genesis_hash: payload.genesis_hash,
+        parent: payload.parent,
+        job_id: payload.pending.id,
+        miner: payload.miner,
+    };
+    let claim = prove_and_verify(payload.pending, payload.private_input, context)?;
+    serde_json::to_writer(std::io::stdout(), &claim)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn apply_memory_limit(max_memory_bytes: u64) {
+    if max_memory_bytes == 0 {
+        return;
+    }
+    let limit = libc::rlimit {
+        rlim_cur: max_memory_bytes as libc::rlim_t,
+        rlim_max: max_memory_bytes as libc::rlim_t,
+    };
+    unsafe {
+        let _ = libc::setrlimit(libc::RLIMIT_AS, &limit);
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_memory_limit(_max_memory_bytes: u64) {}
 
 fn prove_and_verify(
     pending: PendingJobInfo,
@@ -413,6 +568,8 @@ mod tests {
                 max_program_bytes: 4,
                 max_public_input_bytes: 4,
                 max_private_input_bytes: 4,
+                max_prove_seconds: 300,
+                max_prove_memory_bytes: 2 * 1024 * 1024 * 1024,
                 expected_genesis_hash: None,
             },
             client: Client::new(),

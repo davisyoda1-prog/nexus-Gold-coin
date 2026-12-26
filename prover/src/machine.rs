@@ -80,8 +80,8 @@ pub type BaseComponent = (
 );
 /// Base extensions used in conjunction with [`BaseComponent`]. These components are always enabled and are not accessible
 /// to downstream crates. ram_init_final() modifies multiplicities for multiplicity256(), so the ordering between these is important.
-/// Maximum trace log size accepted by the verifier to prevent unbounded memory allocation.
-pub const MAX_VERIFIER_LOG_SIZE: u32 = 22;
+/// Default maximum trace log size accepted by `verify_bounded` to cap verifier memory.
+pub const DEFAULT_MAX_VERIFIER_LOG_SIZE: u32 = 18;
 
 const BASE_EXTENSIONS: &[ExtensionComponent] = &[
     ExtensionComponent::final_reg(),
@@ -308,7 +308,7 @@ impl<C: MachineChip + Sync> Machine<C> {
         exit_code: &[PublicOutputEntry],
         output_memory: &[PublicOutputEntry],
     ) -> Result<(), VerificationError> {
-        Self::verify_with_extensions(
+        Self::verify_with_extensions_and_limit(
             &[],
             proof,
             program_info,
@@ -316,6 +316,28 @@ impl<C: MachineChip + Sync> Machine<C> {
             init_memory,
             exit_code,
             output_memory,
+            None,
+        )
+    }
+
+    pub fn verify_bounded(
+        proof: Proof,
+        program_info: &ProgramInfo,
+        ad: &[u8],
+        init_memory: &[MemoryInitializationEntry],
+        exit_code: &[PublicOutputEntry],
+        output_memory: &[PublicOutputEntry],
+        max_log_size: u32,
+    ) -> Result<(), VerificationError> {
+        Self::verify_with_extensions_and_limit(
+            &[],
+            proof,
+            program_info,
+            ad,
+            init_memory,
+            exit_code,
+            output_memory,
+            Some(max_log_size),
         )
     }
 
@@ -327,6 +349,29 @@ impl<C: MachineChip + Sync> Machine<C> {
         init_memory: &[MemoryInitializationEntry],
         exit_code: &[PublicOutputEntry],
         output_memory: &[PublicOutputEntry],
+    ) -> Result<(), VerificationError> {
+        Self::verify_with_extensions_and_limit(
+            extensions,
+            proof,
+            program_info,
+            ad,
+            init_memory,
+            exit_code,
+            output_memory,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_extensions_and_limit(
+        extensions: &[ExtensionComponent],
+        proof: Proof,
+        program_info: &ProgramInfo,
+        ad: &[u8],
+        init_memory: &[MemoryInitializationEntry],
+        exit_code: &[PublicOutputEntry],
+        output_memory: &[PublicOutputEntry],
+        max_log_size: Option<u32>,
     ) -> Result<(), VerificationError> {
         let Proof {
             stark_proof: proof,
@@ -364,6 +409,7 @@ impl<C: MachineChip + Sync> Machine<C> {
             init_memory,
             exit_code,
             output_memory,
+            max_log_size,
         )?;
 
         let config = PcsConfig::default();
@@ -517,9 +563,11 @@ impl<C: MachineChip + Sync> Machine<C> {
         init_memory: &[MemoryInitializationEntry],
         exit_code: &[PublicOutputEntry],
         output_memory: &[PublicOutputEntry],
+        max_log_size: Option<u32>,
     ) -> Result<(), VerificationError> {
+        let cap = max_log_size.unwrap_or(24);
         let main_log_size = all_log_sizes[0];
-        if !(PreprocessedTraces::MIN_LOG_SIZE..=MAX_VERIFIER_LOG_SIZE).contains(&main_log_size) {
+        if !(PreprocessedTraces::MIN_LOG_SIZE..=cap).contains(&main_log_size) {
             return Err(VerificationError::InvalidStructure(format!(
                 "invalid main trace log_size {main_log_size}"
             )));
@@ -551,7 +599,7 @@ impl<C: MachineChip + Sync> Machine<C> {
             })?;
 
         for (ext, &log_size) in extensions.zip(all_log_sizes.get(1..).unwrap_or_default()) {
-            if !(LOG_N_LANES..=MAX_VERIFIER_LOG_SIZE).contains(&log_size) {
+            if !(LOG_N_LANES..=cap).contains(&log_size) {
                 return Err(VerificationError::InvalidStructure(format!(
                     "invalid extension trace log_size {log_size}"
                 )));
@@ -620,15 +668,16 @@ mod tests {
         .unwrap();
 
         let mut oversized = proof.clone();
-        oversized.log_size[0] = MAX_VERIFIER_LOG_SIZE + 1;
+        oversized.log_size[0] = DEFAULT_MAX_VERIFIER_LOG_SIZE + 1;
         assert!(matches!(
-            Machine::<BaseComponent>::verify(
+            Machine::<BaseComponent>::verify_bounded(
                 oversized,
                 view.get_program_memory(),
                 &[],
                 &[],
                 view.get_exit_code(),
                 view.get_public_output(),
+                DEFAULT_MAX_VERIFIER_LOG_SIZE,
             ),
             Err(VerificationError::InvalidStructure(_))
         ));

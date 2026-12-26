@@ -787,9 +787,21 @@ impl LinearEmulator {
         // Reminder!: Add feature flag to control pre-populating output memory.
         // This allows flexibility in the consistency argument used by the prover.
 
+        let len_word = emulator_harvard
+            .input_memory
+            .segment_bytes(0, Some(WORD_SIZE as u32));
+        let original_len = len_word.try_into().map(u32::from_le_bytes).unwrap_or(0);
+        let max_input_end = WORD_SIZE as u32
+            + emulator_harvard
+                .input_memory
+                .segment_bytes(WORD_SIZE as u32, None)
+                .len() as u32;
+        let clamped_end = (WORD_SIZE as u32)
+            .saturating_add(original_len)
+            .min(max_input_end);
         let public_input = emulator_harvard
             .input_memory
-            .segment_bytes(WORD_SIZE as u32, None); // exclude the first word which is the length
+            .segment_bytes(WORD_SIZE as u32, Some(clamped_end)); // preserve exact unpadded length
         let output_memory_byte_len = emulator_harvard.output_memory.bytes_spanned();
 
         // Replace custom instructions `rin` and `wou` with `lw` and `sw`.

@@ -1,6 +1,11 @@
 //! Consensus primitives for a local Nexus proof-of-useful-work chain.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{Arc, Condvar, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use ed25519_dalek::{
     Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey,
@@ -24,6 +29,8 @@ const WORK_DOMAIN: &[u8] = b"nexus-l1:useful-work:v2";
 pub const COIN_SYMBOL: &str = "NXG";
 pub const COIN_DECIMALS: u8 = 8;
 pub const COIN: Amount = 100_000_000;
+pub const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
+const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
 /// Smallest indivisible unit of the native coin.
 pub type Amount = u64;
@@ -365,12 +372,64 @@ pub enum NexusProofError {
     VerificationPanic,
 }
 
+struct VerificationGate {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+impl VerificationGate {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> VerificationPermit<'_> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active >= MAX_CONCURRENT_VERIFICATIONS {
+            active = self
+                .available
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *active += 1;
+        VerificationPermit(self)
+    }
+}
+
+struct VerificationPermit<'a>(&'a VerificationGate);
+
+impl Drop for VerificationPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        self.0.available.notify_one();
+    }
+}
+
+static VERIFICATION_GATE: VerificationGate = VerificationGate::new();
+
 impl UsefulWorkVerifier for NexusProofVerifier {
     type Error = NexusProofError;
 
     fn validate_job(&self, job: &Job) -> Result<(), Self::Error> {
-        nexus_core::nvm::ElfFile::from_bytes(&job.program)?;
-        Ok(())
+        match catch_unwind(AssertUnwindSafe(|| {
+            nexus_core::nvm::ElfFile::from_bytes(&job.program)
+        })) {
+            Ok(result) => {
+                result?;
+                Ok(())
+            }
+            Err(_) => Err(NexusProofError::VerificationPanic),
+        }
     }
 
     fn verify(
@@ -379,23 +438,26 @@ impl UsefulWorkVerifier for NexusProofVerifier {
         claim: &WorkClaim,
         context: WorkContext,
     ) -> Result<(), Self::Error> {
-        let proof: NexusWorkProof = postcard::from_bytes(&claim.proof)?;
-        let elf = nexus_core::nvm::ElfFile::from_bytes(&job.program)?;
-        let view = nexus_core::nvm::try_view_from_expected(
-            &proof.memory_layout,
-            &job.public_input,
-            job.exit_code,
-            &claim.public_output,
-            &elf,
-            &context.associated_data(),
-        )?;
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            nexus_core::stwo::verify(proof.proof, &view)
+        let _permit = VERIFICATION_GATE.acquire();
+        match catch_unwind(AssertUnwindSafe(|| -> Result<(), NexusProofError> {
+            let proof: NexusWorkProof = postcard::from_bytes(&claim.proof)?;
+            let elf = nexus_core::nvm::ElfFile::from_bytes(&job.program)?;
+            let view = nexus_core::nvm::try_view_from_expected(
+                &proof.memory_layout,
+                &job.public_input,
+                job.exit_code,
+                &claim.public_output,
+                &elf,
+                &context.associated_data(),
+            )?;
+            nexus_core::stwo::verify_bounded(
+                proof.proof,
+                &view,
+                nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE,
+            )?;
+            Ok(())
         })) {
-            Ok(result) => {
-                result?;
-                Ok(())
-            }
+            Ok(result) => result,
             Err(_) => Err(NexusProofError::VerificationPanic),
         }
     }
@@ -457,12 +519,24 @@ pub struct PendingJobInfo {
     pub bounty: Amount,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PendingJobMetadata {
+    pub id: Hash,
+    pub owner: Address,
+    pub bounty: Amount,
+    pub program_hash: Hash,
+    pub program_bytes: usize,
+    pub public_input_bytes: usize,
+    pub exit_code: u32,
+}
+
 #[derive(Clone, Debug)]
 struct State {
     balances: BTreeMap<Address, Amount>,
     nonces: BTreeMap<Address, Nonce>,
     pending_jobs: BTreeMap<Hash, PendingJob>,
     completed_jobs: BTreeSet<Hash>,
+    confirmed_transactions: BTreeMap<Hash, Height>,
     total_supply: Amount,
 }
 
@@ -471,7 +545,7 @@ struct State {
 pub struct Chain<V> {
     genesis: Genesis,
     verifier: V,
-    blocks: Vec<Block>,
+    blocks: Vec<Arc<Block>>,
     state: State,
     genesis_hash: Hash,
     tip_hash: Hash,
@@ -504,6 +578,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             nonces: BTreeMap::new(),
             pending_jobs: BTreeMap::new(),
             completed_jobs: BTreeSet::new(),
+            confirmed_transactions: BTreeMap::new(),
             total_supply,
         };
         Ok(Self {
@@ -530,6 +605,10 @@ impl<V: UsefulWorkVerifier> Chain<V> {
 
     pub fn next_nonce(&self, address: Address) -> Nonce {
         self.state.nonces.get(&address).copied().unwrap_or(0)
+    }
+
+    pub fn confirmed_transaction_height(&self, id: Hash) -> Option<Height> {
+        self.state.confirmed_transactions.get(&id).copied()
     }
 
     pub fn total_supply(&self) -> Amount {
@@ -566,6 +645,34 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         self.state.pending_jobs.get(&id).map(|pending| &pending.job)
     }
 
+    pub fn pending_job_info(&self, id: Hash) -> Option<PendingJobInfo> {
+        self.state
+            .pending_jobs
+            .get(&id)
+            .map(|pending| PendingJobInfo {
+                id,
+                owner: pending.owner,
+                job: pending.job.clone(),
+                bounty: pending.bounty,
+            })
+    }
+
+    pub fn pending_job_summaries(&self) -> Vec<PendingJobMetadata> {
+        self.state
+            .pending_jobs
+            .iter()
+            .map(|(id, pending)| PendingJobMetadata {
+                id: *id,
+                owner: pending.owner,
+                bounty: pending.bounty,
+                program_hash: pending.job.program_hash(),
+                program_bytes: pending.job.program.len(),
+                public_input_bytes: pending.job.public_input.len(),
+                exit_code: pending.job.exit_code,
+            })
+            .collect()
+    }
+
     pub fn pending_jobs(&self) -> Vec<PendingJobInfo> {
         self.state
             .pending_jobs
@@ -579,8 +686,42 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             .collect()
     }
 
-    pub fn blocks(&self) -> &[Block] {
+    pub fn blocks(&self) -> &[Arc<Block>] {
         &self.blocks
+    }
+
+    pub fn last_block(&self) -> Option<&Arc<Block>> {
+        self.blocks.last()
+    }
+
+    pub fn block_at(&self, height: Height) -> Option<&Arc<Block>> {
+        height
+            .checked_sub(1)
+            .and_then(|idx| self.blocks.get(idx as usize))
+    }
+
+    pub fn prefix_clone(&self, common_height: Height) -> Result<Self, ChainError>
+    where
+        V: Clone,
+    {
+        let common_len = usize::try_from(common_height).map_err(|_| ChainError::InvalidHeight {
+            expected: self.height(),
+            actual: common_height,
+        })?;
+        if common_len > self.blocks.len() {
+            return Err(ChainError::InvalidHeight {
+                expected: self.height(),
+                actual: common_height,
+            });
+        }
+        if common_len == self.blocks.len() {
+            return Ok(self.clone());
+        }
+        let mut prefix = Self::new(self.genesis.clone(), self.verifier.clone())?;
+        for block in &self.blocks[..common_len] {
+            prefix.apply_trusted_block(Arc::clone(block))?;
+        }
+        Ok(prefix)
     }
 
     pub fn validate_transaction(&self, transaction: &Transaction) -> Result<(), ChainError> {
@@ -675,26 +816,37 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     }
 
     pub fn add_block(&mut self, block: Block) -> Result<Hash, ChainError> {
-        self.apply_block_internal(block, true)
+        self.add_block_at(block, current_unix_seconds()?)
+    }
+
+    pub fn add_block_at(&mut self, block: Block, now: u64) -> Result<Hash, ChainError> {
+        self.apply_block_internal(Arc::new(block), true, Some(now))
+    }
+
+    /// Replays a previously persisted historical block without applying wall-clock future bounds.
+    pub fn replay_block(&mut self, block: Block) -> Result<Hash, ChainError> {
+        self.apply_block_internal(Arc::new(block), true, None)
     }
 
     /// Replays an already-verified canonical block prefix without repeating proof verification.
-    fn apply_trusted_block(&mut self, block: Block) -> Result<Hash, ChainError> {
-        self.apply_block_internal(block, false)
+    fn apply_trusted_block(&mut self, block: Arc<Block>) -> Result<Hash, ChainError> {
+        self.apply_block_internal(block, false, None)
     }
 
     fn apply_block_internal(
         &mut self,
-        block: Block,
+        block: Arc<Block>,
         verify_proofs: bool,
+        now: Option<u64>,
     ) -> Result<Hash, ChainError> {
-        self.validate_header(&block)?;
+        self.validate_header(&block, now)?;
         let mut next = self.state.clone();
         let mut fees = 0_u64;
         for transaction in &block.transactions {
             fees = fees
                 .checked_add(transaction.fee())
                 .ok_or(ChainError::AmountOverflow)?;
+            let tx_id = transaction.id()?;
             apply_transaction(
                 &self.genesis.config,
                 self.genesis_hash,
@@ -703,6 +855,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
                 transaction,
                 verify_proofs,
             )?;
+            next.confirmed_transactions.insert(tx_id, block.height);
         }
         let available_jobs: BTreeSet<Hash> = next.pending_jobs.keys().copied().collect();
 
@@ -786,7 +939,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             .blocks
             .iter()
             .zip(blocks.iter())
-            .take_while(|(current, proposed)| current == proposed)
+            .take_while(|(current, proposed)| current.as_ref() == *proposed)
             .count();
         let suffix = blocks.into_iter().skip(common_height).collect();
         self.validate_candidate_suffix(common_height as Height, suffix, max_reorg_depth)
@@ -801,6 +954,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     where
         V: Clone,
     {
+        let now = current_unix_seconds()?;
         let common_len = usize::try_from(common_height).map_err(|_| ChainError::InvalidHeight {
             expected: self.height(),
             actual: common_height,
@@ -824,22 +978,14 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         if proposed_height <= self.height() {
             return Ok(None);
         }
-        let mut candidate = if common_len == self.blocks.len() {
-            self.clone()
-        } else {
-            let mut prefix = Self::new(self.genesis.clone(), self.verifier.clone())?;
-            for block in &self.blocks[..common_len] {
-                prefix.apply_trusted_block(block.clone())?;
-            }
-            prefix
-        };
+        let mut candidate = self.prefix_clone(common_height)?;
         for block in suffix {
-            candidate.add_block(block)?;
+            candidate.add_block_at(block, now)?;
         }
         Ok(Some(candidate))
     }
 
-    fn validate_header(&self, block: &Block) -> Result<(), ChainError> {
+    fn validate_header(&self, block: &Block, now: Option<u64>) -> Result<(), ChainError> {
         let expected_height = self.height() + 1;
         if block.height != expected_height {
             return Err(ChainError::InvalidHeight {
@@ -858,6 +1004,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         if block.timestamp == u64::MAX {
             return Err(ChainError::InvalidTimestamp);
         }
+        if let Some(now) = now {
+            if block.timestamp > now.saturating_add(MAX_FUTURE_BLOCK_SECONDS) {
+                return Err(ChainError::InvalidTimestamp);
+            }
+        }
         if let Some(parent) = self.blocks.last() {
             if block.timestamp <= parent.timestamp {
                 return Err(ChainError::InvalidTimestamp);
@@ -865,6 +1016,13 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         }
         Ok(())
     }
+}
+
+fn current_unix_seconds() -> Result<u64, ChainError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| ChainError::InvalidTimestamp)
 }
 
 fn apply_transaction<V: UsefulWorkVerifier>(
@@ -1524,10 +1682,67 @@ mod tests {
             .verify(&wrong_exit, &claim, context)
             .is_err());
 
+        // Far-future timestamps beyond MAX_FUTURE_BLOCK_SECONDS must be rejected at consensus.
+        let now = current_unix_seconds().unwrap();
+        let future_block = Block::new(
+            1,
+            chain.tip(),
+            now + MAX_FUTURE_BLOCK_SECONDS + 60,
+            miner,
+            vec![publish.clone()],
+            vec![claim.clone()],
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.add_block_at(future_block, now),
+            Err(ChainError::InvalidTimestamp)
+        ));
+
         chain
             .mine_block(1, miner, vec![publish], vec![claim])
             .unwrap();
         assert_eq!(chain.height(), 1);
+    }
+
+    #[test]
+    fn verifies_real_stwo_proof_with_unaligned_public_input() {
+        let owner = key(12);
+        let miner = Address::from(&key(13));
+        let chain = Chain::new(genesis((&owner).into()), NexusProofVerifier).unwrap();
+        let elf_bytes = include_bytes!("../../vm/test/fib_10.elf").to_vec();
+        let unaligned_input = b"abc".to_vec();
+        let job = Job {
+            program: elf_bytes.clone(),
+            public_input: unaligned_input.clone(),
+            exit_code: 0,
+        };
+        let tx = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            job.clone(),
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        let job_id = tx.id().unwrap();
+        let context = chain.work_context(job_id, miner);
+        let elf = nexus_core::nvm::ElfFile::from_bytes(&elf_bytes).unwrap();
+        let (view, trace) =
+            nexus_core::nvm::k_trace(elf, &context.associated_data(), &unaligned_input, &[], 1)
+                .unwrap();
+        let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
+        let claim = WorkClaim {
+            job_id,
+            public_output: view.view_public_output().unwrap_or_default(),
+            proof: postcard::to_stdvec(&NexusWorkProof {
+                proof,
+                memory_layout: trace.memory_layout,
+            })
+            .unwrap(),
+        };
+        NexusProofVerifier.verify(&job, &claim, context).unwrap();
     }
 
     #[test]
@@ -1543,20 +1758,23 @@ mod tests {
         mine_job(&mut longer, &owner, Address::from(&key(7)), 11);
         mine_job(&mut longer, &owner, Address::from(&key(7)), 12);
 
+        let longer_blocks: Vec<Block> = longer.blocks().iter().map(|b| (**b).clone()).collect();
+        let current_blocks: Vec<Block> = current.blocks().iter().map(|b| (**b).clone()).collect();
+
         assert!(matches!(
-            current.validate_candidate(longer.blocks().to_vec(), 1),
+            current.validate_candidate(longer_blocks.clone(), 1),
             Err(ChainError::ReorgTooDeep {
                 maximum: 1,
                 actual: 2
             })
         ));
         let selected = current
-            .validate_candidate(longer.blocks().to_vec(), 2)
+            .validate_candidate(longer_blocks, 2)
             .unwrap()
             .unwrap();
         assert_eq!(selected.tip(), longer.tip());
         assert!(selected
-            .validate_candidate(current.blocks().to_vec(), 64)
+            .validate_candidate(current_blocks, 64)
             .unwrap()
             .is_none());
     }

@@ -57,13 +57,14 @@ pub mod nvm {
             ..expected_elf.clone()
         };
         let program_memory = internals::elf_into_program_info(&converted_elf, memory_layout);
+        let input_len_u32 =
+            u32::try_from(expected_public_input.len()).map_err(|_| ViewError::Overflow)?;
         let padded_input_len = expected_public_input
             .len()
             .checked_next_multiple_of(nexus_vm::WORD_SIZE)
             .ok_or(ViewError::Overflow)?;
-        let padded_len_u32 = u32::try_from(padded_input_len).map_err(|_| ViewError::Overflow)?;
         let mut padded_input = Vec::with_capacity(nexus_vm::WORD_SIZE + padded_input_len);
-        padded_input.extend_from_slice(&padded_len_u32.to_le_bytes());
+        padded_input.extend_from_slice(&input_len_u32.to_le_bytes());
         padded_input.extend_from_slice(expected_public_input);
         padded_input.resize(nexus_vm::WORD_SIZE + padded_input_len, 0);
         let input_memory = internals::slice_into_io_entries::<internals::MemoryInitializationEntry>(
@@ -201,20 +202,35 @@ pub mod nvm {
         let expected_input_span = nexus_vm::WORD_SIZE
             .checked_add(padded_input_len)
             .ok_or(ViewError::Overflow)?;
-        let layout_input_span = (layout.public_input_end() - layout.public_input_start()) as usize;
+        let layout_input_span = layout
+            .public_input_end()
+            .checked_sub(layout.public_input_start())
+            .ok_or(ViewError::InvalidMemoryLayout(
+                "inverted public input range",
+            ))? as usize;
         if layout_input_span != expected_input_span {
             return Err(ViewError::InvalidMemoryLayout(
                 "public input span does not match layout",
             ));
         }
-        let layout_output_span =
-            (layout.public_output_end() - layout.public_output_start()) as usize;
+        let layout_output_span = layout
+            .public_output_end()
+            .checked_sub(layout.public_output_start())
+            .ok_or(ViewError::InvalidMemoryLayout(
+                "inverted public output range",
+            ))? as usize;
         if expected_public_output.len() > layout_output_span {
             return Err(ViewError::InvalidMemoryLayout(
                 "public output exceeds layout span",
             ));
         }
-        let layout_ad_span = (layout.ad_end() - layout.ad_start()) as usize;
+        let layout_ad_span =
+            layout
+                .ad_end()
+                .checked_sub(layout.ad_start())
+                .ok_or(ViewError::InvalidMemoryLayout(
+                    "inverted associated data range",
+                ))? as usize;
         if expected_ad.len() > layout_ad_span {
             return Err(ViewError::InvalidMemoryLayout(
                 "associated data exceeds layout span",
@@ -265,7 +281,10 @@ pub mod nvm {
 
 /// Stwo proving
 pub mod stwo {
-    pub use nexus_vm_prover::{prove, verify, Proof, ProvingError, VerificationError};
+    pub use nexus_vm_prover::{
+        prove, verify, verify_bounded, Proof, ProvingError, VerificationError,
+        DEFAULT_MAX_VERIFIER_LOG_SIZE,
+    };
 }
 
 #[cfg(test)]
@@ -290,7 +309,7 @@ mod tests {
             None,
             0x1000,
             0x1000,
-            padded_len as u32,
+            unaligned_input.len() as u32,
             0,
             program_size,
             16,
@@ -299,9 +318,16 @@ mod tests {
 
         let view = nvm::try_view_from_expected(&layout, unaligned_input, 0, &[], &elf, b"ad")
             .expect("valid layout and unaligned input should build a view");
+        let raw_input = view.get_public_input();
+        assert_eq!(raw_input.len(), nexus_vm::WORD_SIZE + padded_len);
         assert_eq!(
-            view.get_public_input().len(),
-            nexus_vm::WORD_SIZE + padded_len
+            u32::from_le_bytes([
+                raw_input[0].value,
+                raw_input[1].value,
+                raw_input[2].value,
+                raw_input[3].value,
+            ]),
+            unaligned_input.len() as u32
         );
         assert_eq!(
             view.view_tracked_ram_size(),
