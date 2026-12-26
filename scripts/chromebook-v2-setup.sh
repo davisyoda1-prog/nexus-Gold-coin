@@ -70,20 +70,24 @@ done
 
 if [[ "$SKIP_USB_BACKUP" != true ]]; then
     USB_CANDIDATES=()
-    if [[ -d /mnt/chromeos/removable ]]; then
-        while IFS= read -r -d '' entry; do
-            USB_CANDIDATES+=("$entry")
-        done < <(find /mnt/chromeos/removable -mindepth 1 -maxdepth 1 -type d -print0)
-    fi
+    for removable_root in /mnt/chromeos/removable /mnt/shared/removable; do
+        if [[ -d "$removable_root" ]]; then
+            while IFS= read -r -d '' entry; do
+                if [[ -d "$entry" ]]; then
+                    USB_CANDIDATES+=("$entry")
+                fi
+            done < <(find "$removable_root" -mindepth 1 -maxdepth 1 -print0)
+        fi
+    done
     if [[ ${#USB_CANDIDATES[@]} -eq 0 ]]; then
-        echo "No Linux-shared USB drive found under /mnt/chromeos/removable/." >&2
+        echo "No Linux-shared USB drive found under /mnt/chromeos/removable/ or /mnt/shared/removable/." >&2
         echo "1. Plug in your USB stick." >&2
         echo "2. Open ChromeOS Files -> right-click the USB drive -> Share with Linux." >&2
         echo "3. Re-run this script (or pass --skip-usb-backup only if you already verified another offline backup)." >&2
         exit 1
     fi
     if [[ ${#USB_CANDIDATES[@]} -gt 1 ]]; then
-        echo "Multiple USB drives found under /mnt/chromeos/removable/:" >&2
+        echo "Multiple USB drives found:" >&2
         printf '  %s\n' "${USB_CANDIDATES[@]}" >&2
         echo "Leave only the intended backup USB shared with Linux and re-run." >&2
         exit 1
@@ -98,7 +102,7 @@ if [[ "$SKIP_USB_BACKUP" != true ]]; then
             echo "Refusing to overwrite different existing backup at $dst" >&2
             exit 1
         fi
-        cp -p "$src" "$dst"
+        cp "$src" "$dst"
     done
     sync
     for name in owner-wallet-v2.json faucet-wallet-v2.json miner-wallet-v2.json; do
