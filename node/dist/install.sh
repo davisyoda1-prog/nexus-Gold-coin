@@ -30,6 +30,7 @@ if [[ ! -f "$token_file" ]]; then
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$token_file"
     printf '\n' >> "$token_file"
 fi
+chmod 0600 "$token_file"
 if grep -qF "/home/CHROMEBOOK_USER" "$config_dir/nexus-node.json"; then
     sed -i "s|/home/CHROMEBOOK_USER|$HOME|" "$config_dir/nexus-node.json"
 fi
