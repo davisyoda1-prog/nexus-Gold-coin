@@ -213,7 +213,9 @@ If a job needs a private witness, place its already encoded bytes at
 `~/nexus-gold/miner-inputs/<job-id>.bin`. Witnesses remain local. The miner
 checks configured size bounds, verifies the generated proof locally, invokes
 the chain verifier again, submits the work claim, and then makes an
-authenticated mining request.
+authenticated mining request. The miner permits plain HTTP only for loopback
+node URLs; use HTTPS for any remote node to avoid sending authorization data
+in cleartext. Redirects are disabled for the authenticated client.
 
 The approved public-testnet fork-choice and finality rules are specified in
 [docs/consensus.md](docs/consensus.md). The design requires exactly one verified

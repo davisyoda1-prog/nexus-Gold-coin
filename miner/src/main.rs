@@ -86,6 +86,31 @@ impl MinerConfig {
     }
 }
 
+fn validate_node_url(raw: &str) -> Result<String, MinerError> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|_| MinerError::Configuration("node_url must be a valid absolute URL".into()))?;
+    let host = url.host_str().unwrap_or_default();
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    let secure_transport = url.scheme() == "https" || (url.scheme() == "http" && is_loopback);
+    if !secure_transport
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(MinerError::Configuration(
+            "node_url must use HTTPS except for a loopback HTTP address".into(),
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 #[derive(Deserialize, Serialize)]
 struct WorkerPayload {
     pending: PendingJobInfo,
@@ -147,6 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let config = MinerConfig::from_path(cli.config)?;
+    let node_url = validate_node_url(&config.node_url)?;
     let wallet = EncryptedWallet::load(expand_home(&config.wallet_path)?)?;
     let miner_address = wallet.address()?;
     let admin_token = env::var(&config.admin_token_env).map_err(|_| {
@@ -164,8 +190,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(config.request_timeout_seconds))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let node_url = config.node_url.trim_end_matches('/').to_owned();
     let expected_chain_id = Hash::digest(config.network_name.as_bytes());
     let status: StatusResponse = get_json(&client, &format!("{node_url}/v1/status")).await?;
     if status.chain_id != expected_chain_id {
@@ -552,6 +578,25 @@ enum MinerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requires_tls_for_remote_node_urls() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "https://node.example:8080",
+        ] {
+            assert!(validate_node_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://node.example:8080",
+            "https://node.example:8080/path",
+            "ftp://node.example:8080",
+        ] {
+            assert!(validate_node_url(url).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn rejects_oversized_jobs_and_defers_failures() {
