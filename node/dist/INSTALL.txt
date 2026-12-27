@@ -28,6 +28,11 @@ INSTALL
    export NEXUS_NODE_ADMIN_TOKEN="$(cat "$HOME/nexus-gold/admin-token")"
    nexus-node --config "$HOME/nexus-gold/nexus-node.json"
 
+   The installer restricts the token file to mode 600. Keep the node on
+   127.0.0.1:8080 for local use, and never send its token over public HTTP.
+   Existing configuration files are preserved on reinstall; check their
+   listen address and admin_token_env before starting.
+
 5. In another terminal, check it:
 
    curl http://127.0.0.1:8080/v1/status
