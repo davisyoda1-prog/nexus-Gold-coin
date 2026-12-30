@@ -1,0 +1,24 @@
+Nexus Gold
+Copyright (c) 2026 Gary Davis
+
+This repository is a derivative work built on Nexus zkVM 3.0.
+
+1. Upstream Components (Business Source License 1.1)
+The upstream Nexus zkVM 3.0 components retained in this repository (including
+vm/, prover/, prover2/, runtime/, sdk/, core/, common/, and precompiles/)
+remain copyright (c) 2025 Nexus Laboratories, Inc. and are governed by the
+Business Source License 1.1 in LICENSE.
+
+2. Original Nexus Gold Additions
+The original Nexus Gold Layer 1 components, documentation, deployment assets,
+and website additions created in this repository (including chain/, node/,
+wallet/, faucet/, explorer/, miner/, website/, scripts/, deploy/, and
+docs/consensus.md) are authored by Gary Davis. As derivative and integrated
+components of the Nexus zkVM 3.0 codebase, distribution and production use
+remain subject to the terms of LICENSE unless and until modified under a
+separate written license after review by qualified legal counsel.
+
+3. Non-Affiliation & Testnet Notice
+Nexus Gold (NXG) is an independent experimental public testnet with no
+represented monetary value. It is not affiliated with, sponsored by, or
+endorsed by Nexus Laboratories, Inc. or nexus.xyz.
