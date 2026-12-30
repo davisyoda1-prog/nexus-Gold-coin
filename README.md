@@ -1,20 +1,29 @@
-# The Nexus gold coin
+![Nexus Gold — Proof of Useful Work & Post-Quantum Layer 1](./assets/nexus_docs-header.png)
+
+# Nexus Gold (Testnet v2)
 
 <div align="left">
-    <a 
-        <img src="https://img.shields.io/github/contributors/nexus-xyz/nexus-zkvm.svg"></a>
-    <a href="https://x.com/NexusLabs">
-        <img src="https://img.shields.io/badge/Twitter-black?logo=x&logoColor=white"/></a>
-    <a href="https://nexus.xyz">
-        <img src="https://img.shields.io/static/v1?label=Stage&message=Alpha&color=2BB4AB"/></a>
+    <a href="https://davisyoda1-prog.github.io/nexus-Gold-coin/">
+        <img src="https://img.shields.io/badge/Explorer-GitHub%20Pages-F5B83D" alt="GitHub Pages Explorer"/></a>
+    <img src="https://img.shields.io/static/v1?label=Stage&message=Testnet%20v2%20Alpha&color=2BB4AB" alt="Stage: Testnet v2 Alpha"/>
+    <img src="https://img.shields.io/static/v1?label=Auth&message=Ed25519%20%2B%20ML--DSA--65&color=1F6FEB" alt="Hybrid Ed25519 + ML-DSA-65"/>
 </div>
 
+**Nexus Gold** is an experimental Proof-of-Useful-Work Layer 1 built in Rust with
+the Nexus RISC-V zkVM, [Stwo](https://github.com/starkware-libs/stwo) by
+[StarkWare](https://starkware.co/blog/starkware-new-proving-record/), and
+mandatory hybrid **Ed25519 + NIST FIPS 204 ML-DSA-65** transaction
+authorization.
 
-The Nexus zero-knowledge virtual machine is a modular, extensible, prover-optimized, fully-specified zkVM written in Rust, focused on performance and security. Built with [Stwo](https://github.com/starkware-libs/stwo) by [StarkWare](https://starkware.co/blog/starkware-new-proving-record/). Review the specification [here](./specification/zkvm-spec-3.0.pdf).
+> **Independent Project Notice:** Nexus Gold (`NXG`) is an independent
+> experimental public testnet built on the retained Nexus zkVM 3.0 core
+> ([specification](./specification/zkvm-spec-3.0.pdf), governed by
+> [LICENSE](./LICENSE) and [NOTICE](./NOTICE)). It is not affiliated with,
+> sponsored by, or endorsed by Nexus Laboratories, Inc. or `nexus.xyz`, and
+> testnet `NXG` has no monetary value.
 
-To get started with the Nexus zkVM, check out the [Getting Started](https://docs.nexus.xyz/zkvm/proving/index) page.
-
-*The Nexus zkVM is in an experimental stage and is not currently recommended for production use.*
+*Both the underlying zkVM and Nexus Gold Layer 1 are in an experimental alpha
+stage and are not currently recommended for production or value-bearing use.*
 
 ## Experimental Proof-of-Useful-Work Layer 1
 
@@ -229,7 +238,7 @@ finality. Mainnet additionally requires TLS termination, independent security
 and economic audits, distributed monitoring, and applicable legal and tax
 review.
 
-### The Nexus gold  Assurance through Open Science
+### The Nexus Gold Assurance through Open Science
 
 We believe a zkVM must provide an efficient proving mechanism without compromising on security and correctness. A zkVM cannot provide transparency without being transparent itself. Every component of a zkVM should be powered by fully and publicly specified cryptographic components, with careful analysis of security and performance.
 
@@ -237,10 +246,14 @@ The Nexus zkVM features no code obfuscation, no proprietary components, and no c
 
 ### Modular and Extensible
 
-The Nexus zkVM is designed to be defense in depth  and extensible, with highly optimized isolated components. Configured out of the box with thoroughly-analyzed, sensible defaults (such as the choice of prover and the memory model) that will work for most users, developers can feel confident in the security and performance of the zkVM whatever their application.
+The Nexus zkVM is designed to be defense-in-depth and extensible, with highly optimized isolated components. Configured out of the box with thoroughly-analyzed, sensible defaults (such as the choice of prover and the memory model) that will work for most users, developers can feel confident in the security and performance of the zkVM whatever their application.
 
-That said, the Nexus zkVM is also designed to be extensible. Source-available code and consistent development by the Nexus team enables support for new languages, new precompiles, and new provers as the state-of-the-art advances, all with no vendor lock-in.
+That said, the Nexus zkVM is also designed to be extensible. Source-available code and consistent development enables support for new languages, new precompiles, and new provers as the state-of-the-art advances, all with no vendor lock-in.
 
 ### Learn More
 
-See our zkVM documentation, including guides and walkthroughs, at .
+- **Consensus & Fork-Choice Spec:** [docs/consensus.md](./docs/consensus.md)
+- **Three-Node Docker Deployment:** [deploy/docker-compose/README.md](./deploy/docker-compose/README.md)
+- **Live Static Explorer & Docs:** [https://davisyoda1-prog.github.io/nexus-Gold-coin/](https://davisyoda1-prog.github.io/nexus-Gold-coin/)
+- **Upstream Nexus zkVM 3.0 Spec:** [specification/zkvm-spec-3.0.pdf](./specification/zkvm-spec-3.0.pdf)
+- **Source Repository:** [https://github.com/davisyoda1-prog/nexus-Gold-coin](https://github.com/davisyoda1-prog/nexus-Gold-coin)
