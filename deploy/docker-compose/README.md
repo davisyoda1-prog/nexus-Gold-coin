@@ -31,19 +31,68 @@ curl http://127.0.0.1:8080/metrics
 ```
 
 For a public VPS, `deploy/Caddyfile` is an optional Caddy reverse proxy for
-the first node. Set `NEXUS_PUBLIC_HOST` in Caddy's service environment to a
-DNS name pointing to the VPS, then configure Caddy to load that file. Open
-ports 80 and 443 for automatic certificate issuance and HTTPS. It requires
-TLS 1.3, overwrites `X-Forwarded-For` with `{remote_host}` to prevent client
-rate-limit spoofing, sets defensive response headers, and denies `/metrics`,
-`/v1/mine`, and `/v1/peers`; use those endpoints only from the host via
-`127.0.0.1:8080`. Keep the Compose host ports bound to loopback and restrict
-direct access with firewall rules. The other two nodes remain local unless
-separately configured.
+the first node, and `deploy/Caddyfile.explorer` is an optional TLS 1.3 reverse
+proxy for `nexus-explorer` on `127.0.0.1:8081`. Set `NEXUS_PUBLIC_HOST` (or
+`NEXUS_EXPLORER_HOST`) in Caddy's service environment to a DNS name pointing to
+the VPS, then configure Caddy to load the file. Open ports 80 and 443 for
+automatic certificate issuance and HTTPS. Both Caddyfiles require TLS 1.3,
+overwrite `X-Forwarded-For` with `{remote_host}` to prevent client rate-limit
+spoofing, and set defensive response headers; `deploy/Caddyfile` also denies
+`/metrics`, `/v1/mine`, and `/v1/peers` (use those only locally via
+`127.0.0.1:8080`). Keep the Compose host ports bound to loopback and restrict
+direct access with firewall rules.
 
 The node sees the proxy as its client unless its trusted proxies are explicitly
 configured. Do not trust forwarded client IPs from arbitrary hosts. Keep admin
 tokens out of public requests, and never send them over unencrypted networks.
+
+## Multi-host bootstrap deployment (separate VPS hosts)
+
+To move from single-host Compose to independent bootstrap nodes across separate
+providers:
+
+1. Generate one shared v2 `treasury_address` and `faucet_address` from offline
+   hardware/Chromebook-backed wallets and commit or distribute the identical
+   genesis economics across all three nodes.
+2. On each host, bind `nexus-node` to `127.0.0.1:8080`, run Caddy with
+   `deploy/Caddyfile` in front of it, and allow only `80/tcp` and `443/tcp`
+   (plus SSH) in the host firewall (`ufw` / cloud security group).
+3. List each node's `https://<host-n>` URL in `public_url` and the other two
+   `https://` bootstrap URLs in `peers` (keep `trusted_proxy_ips` restricted to
+   `["127.0.0.1", "::1"]`).
+
+## Prometheus alerting
+
+An optional hardened Prometheus stack with alert rules for node downtime,
+finality partitions (`nexus_fork_rejected_finality_total`), authentication
+failures, rate-limit surges, and rejected work/transactions lives under
+`deploy/monitoring/`:
+
+```shell
+cd deploy/docker-compose
+docker compose -f compose.yml -f ../monitoring/compose.monitoring.yml up -d
+```
+
+Prometheus listens strictly on `http://127.0.0.1:9090` (never expose port 9090
+publicly). For multi-host VPS setups, scrape each host over an encrypted private
+mesh (WireGuard/Tailscale) or SSH tunnel rather than exposing `/metrics` over
+the public internet.
+
+## Chaos & soak testing
+
+Run the 3-node multi-peer chaos test (gossip, partition/reorg recovery, finality
+conflict alerts, and snapshot restart):
+
+```shell
+cargo test --locked --release -p nexus-node --test chaos_soak
+```
+
+Run the extended multi-round soak test (configure rounds via
+`NEXUS_CHAOS_ROUNDS`, default `20`):
+
+```shell
+NEXUS_CHAOS_ROUNDS=20 cargo test --locked --release -p nexus-node --test chaos_soak -- --ignored --nocapture
+```
 
 ## Administrative requests
 

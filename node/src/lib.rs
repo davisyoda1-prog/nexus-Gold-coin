@@ -1346,7 +1346,7 @@ impl Node {
         while set.join_next().await.is_some() {}
     }
 
-    async fn sync_once(&self) {
+    pub async fn sync_once(&self) {
         let peers = match self.inner.peers.read() {
             Ok(peers) => peers.clone(),
             Err(_) => return,
@@ -1598,7 +1598,7 @@ impl Node {
         }
     }
 
-    fn save_finalized_snapshot_on_shutdown(&self) {
+    pub fn save_finalized_snapshot_on_shutdown(&self) {
         let Ok(chain) = self.lock_chain() else {
             return;
         };
