@@ -761,4 +761,456 @@ mod tests {
             .trusted_proxy_ips
             .is_empty());
     }
+
+    type TxStatusMap = Arc<Mutex<std::collections::BTreeMap<Hash, (String, Option<u64>)>>>;
+
+    #[derive(Clone)]
+    struct MockNodeState {
+        chain_id: Hash,
+        genesis_hash: Hash,
+        finalized_height: Arc<Mutex<u64>>,
+        confirmed_next_nonce: Arc<Mutex<u64>>,
+        finalized_next_nonce: Arc<Mutex<u64>>,
+        tx_statuses: TxStatusMap,
+        submitted: Arc<Mutex<Vec<Transaction>>>,
+        reject_submissions: Arc<Mutex<bool>>,
+    }
+
+    async fn start_mock_node(
+        chain_id: Hash,
+        genesis_hash: Hash,
+    ) -> (String, MockNodeState, tokio::task::JoinHandle<()>) {
+        use axum::extract::Path as AxumPath;
+        let state = MockNodeState {
+            chain_id,
+            genesis_hash,
+            finalized_height: Arc::new(Mutex::new(0)),
+            confirmed_next_nonce: Arc::new(Mutex::new(0)),
+            finalized_next_nonce: Arc::new(Mutex::new(0)),
+            tx_statuses: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            submitted: Arc::new(Mutex::new(Vec::new())),
+            reject_submissions: Arc::new(Mutex::new(false)),
+        };
+
+        async fn status_handler(
+            axum::extract::State(st): axum::extract::State<MockNodeState>,
+        ) -> Json<serde_json::Value> {
+            let fin = *st.finalized_height.lock().await;
+            Json(serde_json::json!({
+                "chain_id": st.chain_id,
+                "genesis_hash": st.genesis_hash,
+                "finalized_height": fin,
+            }))
+        }
+
+        async fn account_handler(
+            axum::extract::State(st): axum::extract::State<MockNodeState>,
+        ) -> Json<serde_json::Value> {
+            let confirmed_nonce = *st.confirmed_next_nonce.lock().await;
+            let finalized_nonce = *st.finalized_next_nonce.lock().await;
+            Json(serde_json::json!({
+                "confirmed_balance": 1_000_000_000_u64,
+                "confirmed_next_nonce": confirmed_nonce,
+                "finalized_next_nonce": finalized_nonce,
+                "has_pending_transactions": false,
+            }))
+        }
+
+        async fn tx_status_handler(
+            axum::extract::State(st): axum::extract::State<MockNodeState>,
+            AxumPath(id): AxumPath<String>,
+        ) -> Json<serde_json::Value> {
+            let hash = parse_hash(&id).unwrap();
+            let map = st.tx_statuses.lock().await;
+            let (status, height) = map
+                .get(&hash)
+                .cloned()
+                .unwrap_or_else(|| ("unknown".to_string(), None));
+            Json(serde_json::json!({
+                "status": status,
+                "height": height,
+            }))
+        }
+
+        async fn submit_tx_handler(
+            axum::extract::State(st): axum::extract::State<MockNodeState>,
+            Json(tx): Json<Transaction>,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            if *st.reject_submissions.lock().await {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "node overloaded" })),
+                );
+            }
+            let id = tx.id().unwrap();
+            st.submitted.lock().await.push(tx);
+            (StatusCode::OK, Json(serde_json::json!({ "hash": id })))
+        }
+
+        let router = Router::new()
+            .route("/v1/status", get(status_handler))
+            .route("/v1/accounts/{address}/pending", get(account_handler))
+            .route("/v1/transactions/{id}/status", get(tx_status_handler))
+            .route("/v1/transactions", post(submit_tx_handler))
+            .with_state(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), state, task)
+    }
+
+    fn test_faucet_runtime(dir: &Path, seed: u8) -> (HybridSigningKey, PathBuf, FaucetPolicy) {
+        let signing_key = HybridSigningKey::from_seeds([seed; 32], [seed.wrapping_add(10); 32]);
+        let ledger_path = dir.join("faucet-ledger.jsonl");
+        let policy = FaucetPolicy {
+            claim_amount: 100_000,
+            address_cooldown_seconds: 60,
+            client_cooldown_seconds: 60,
+            address_daily_limit: 500_000,
+            client_daily_claim_limit: 5,
+            daily_total_limit: 5_000_000,
+        };
+        (signing_key, ledger_path, policy)
+    }
+
+    fn test_app_state(
+        node_url: String,
+        chain_id: Hash,
+        genesis_hash: Hash,
+        signing_key: HybridSigningKey,
+        ledger: FaucetLedger,
+    ) -> AppState {
+        let faucet_address = Address::from(&signing_key);
+        AppState {
+            config: FaucetConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                node_url,
+                network_name: "nexus-gold-test".into(),
+                wallet_path: "unused".into(),
+                expected_genesis_hash: None,
+                ledger_path: "unused".into(),
+                faucet_address: hex::encode(faucet_address.0),
+                claim_amount: 100_000,
+                reserve_balance: 1_000_000,
+                transaction_fee: 10,
+                address_cooldown_seconds: 60,
+                client_cooldown_seconds: 60,
+                address_daily_limit: 500_000,
+                client_daily_claim_limit: 5,
+                daily_total_limit: 5_000_000,
+                max_concurrent_requests: 8,
+                request_timeout_seconds: 5,
+                trusted_proxy_ips: vec![],
+            },
+            chain_id,
+            genesis_hash,
+            faucet_address,
+            client: reqwest::Client::new(),
+            runtime: Arc::new(Mutex::new(Runtime {
+                signing_key,
+                ledger,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_waits_for_finality_on_confirmed_payouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_id = Hash([1; 32]);
+        let genesis_hash = Hash([2; 32]);
+        let (node_url, mock, task) = start_mock_node(chain_id, genesis_hash).await;
+        let (signing_key, ledger_path, policy) = test_faucet_runtime(dir.path(), 1);
+        let recipient = Address([9; 32]);
+        let tx = Transaction::signed_transfer(
+            &signing_key,
+            chain_id,
+            genesis_hash,
+            recipient,
+            policy.claim_amount,
+            10,
+            0,
+        )
+        .unwrap();
+        let tx_id = tx.id().unwrap();
+        let mut ledger = FaucetLedger::open(&ledger_path, policy).unwrap();
+        ledger
+            .append(ClaimRecord {
+                timestamp: 100,
+                client_ip: "203.0.113.10".parse().unwrap(),
+                recipient,
+                amount: policy.claim_amount,
+                transaction_id: tx_id,
+                delivered: false,
+                transaction: Some(tx),
+            })
+            .unwrap();
+        let mut runtime = Runtime {
+            signing_key,
+            ledger,
+        };
+        mock.tx_statuses
+            .lock()
+            .await
+            .insert(tx_id, ("confirmed".into(), Some(2)));
+        *mock.finalized_height.lock().await = 1;
+
+        let client = reqwest::Client::new();
+        reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(runtime.ledger.pending_payouts().len(), 1);
+
+        *mock.finalized_height.lock().await = 2;
+        reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert!(runtime.ledger.pending_payouts().is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_resubmits_reorged_payout_when_nonce_still_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_id = Hash([3; 32]);
+        let genesis_hash = Hash([4; 32]);
+        let (node_url, mock, task) = start_mock_node(chain_id, genesis_hash).await;
+        let (signing_key, ledger_path, policy) = test_faucet_runtime(dir.path(), 2);
+        let recipient = Address([10; 32]);
+        let tx = Transaction::signed_transfer(
+            &signing_key,
+            chain_id,
+            genesis_hash,
+            recipient,
+            policy.claim_amount,
+            10,
+            0,
+        )
+        .unwrap();
+        let tx_id = tx.id().unwrap();
+        let mut ledger = FaucetLedger::open(&ledger_path, policy).unwrap();
+        ledger
+            .append(ClaimRecord {
+                timestamp: 100,
+                client_ip: "203.0.113.11".parse().unwrap(),
+                recipient,
+                amount: policy.claim_amount,
+                transaction_id: tx_id,
+                delivered: false,
+                transaction: Some(tx),
+            })
+            .unwrap();
+        let mut runtime = Runtime {
+            signing_key,
+            ledger,
+        };
+        *mock.confirmed_next_nonce.lock().await = 0;
+
+        let client = reqwest::Client::new();
+        let err = reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("resubmitted"));
+        let submitted = mock.submitted.lock().await;
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].id().unwrap(), tx_id);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_waits_for_finalized_nonce_conflict_then_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_id = Hash([5; 32]);
+        let genesis_hash = Hash([6; 32]);
+        let (node_url, mock, task) = start_mock_node(chain_id, genesis_hash).await;
+        let (signing_key, ledger_path, policy) = test_faucet_runtime(dir.path(), 3);
+        let recipient = Address([11; 32]);
+        let original = Transaction::signed_transfer(
+            &signing_key,
+            chain_id,
+            genesis_hash,
+            recipient,
+            policy.claim_amount,
+            10,
+            0,
+        )
+        .unwrap();
+        let original_id = original.id().unwrap();
+        let mut ledger = FaucetLedger::open(&ledger_path, policy).unwrap();
+        ledger
+            .append(ClaimRecord {
+                timestamp: 100,
+                client_ip: "203.0.113.12".parse().unwrap(),
+                recipient,
+                amount: policy.claim_amount,
+                transaction_id: original_id,
+                delivered: false,
+                transaction: Some(original),
+            })
+            .unwrap();
+        let mut runtime = Runtime {
+            signing_key,
+            ledger,
+        };
+        *mock.confirmed_next_nonce.lock().await = 1;
+        *mock.finalized_next_nonce.lock().await = 0;
+
+        let client = reqwest::Client::new();
+        let err = reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("awaits local finality"));
+        assert!(mock.submitted.lock().await.is_empty());
+
+        *mock.finalized_next_nonce.lock().await = 1;
+        let err = reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("re-issued"));
+
+        let submitted = mock.submitted.lock().await.clone();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].nonce(), 1);
+        let replacement_id = submitted[0].id().unwrap();
+        assert_ne!(replacement_id, original_id);
+
+        drop(runtime);
+        let reopened = FaucetLedger::open(&ledger_path, policy).unwrap();
+        let pending = reopened.pending_payouts();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].transaction_id, replacement_id);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn claim_persists_pending_payout_on_submission_failure_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_id = Hash([7; 32]);
+        let genesis_hash = Hash([8; 32]);
+        let (node_url, mock, task) = start_mock_node(chain_id, genesis_hash).await;
+        let (signing_key, ledger_path, policy) = test_faucet_runtime(dir.path(), 4);
+        let ledger = FaucetLedger::open(&ledger_path, policy).unwrap();
+        let state = test_app_state(
+            node_url.clone(),
+            chain_id,
+            genesis_hash,
+            signing_key,
+            ledger,
+        );
+        let recipient = Address([12; 32]);
+
+        *mock.reject_submissions.lock().await = true;
+        let Err(err) = claim(
+            axum::extract::State(state.clone()),
+            ConnectInfo("198.51.100.42:1234".parse().unwrap()),
+            HeaderMap::new(),
+            Json(ClaimRequest {
+                address: hex::encode(recipient.0),
+            }),
+        )
+        .await
+        else {
+            panic!("expected claim to fail when node rejects transactions");
+        };
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("did not accept"));
+
+        let pending_id = {
+            let mut runtime = state.runtime.lock().await;
+            let pending = runtime.ledger.pending_payouts();
+            assert_eq!(pending.len(), 1);
+            let id = pending[0].transaction_id;
+
+            *mock.reject_submissions.lock().await = false;
+            let err = reconcile_pending_payouts(
+                &state.client,
+                &node_url,
+                state.faucet_address,
+                chain_id,
+                genesis_hash,
+                state.config.reserve_balance,
+                state.config.transaction_fee,
+                &mut runtime,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.message.contains("resubmitted"));
+            id
+        };
+        assert_eq!(mock.submitted.lock().await.len(), 1);
+        assert_eq!(mock.submitted.lock().await[0].id().unwrap(), pending_id);
+
+        mock.tx_statuses
+            .lock()
+            .await
+            .insert(pending_id, ("confirmed".into(), Some(1)));
+        *mock.finalized_height.lock().await = 1;
+        {
+            let mut runtime = state.runtime.lock().await;
+            reconcile_pending_payouts(
+                &state.client,
+                &node_url,
+                state.faucet_address,
+                chain_id,
+                genesis_hash,
+                state.config.reserve_balance,
+                state.config.transaction_fee,
+                &mut runtime,
+            )
+            .await
+            .unwrap();
+            assert!(runtime.ledger.pending_payouts().is_empty());
+        }
+        task.abort();
+    }
 }

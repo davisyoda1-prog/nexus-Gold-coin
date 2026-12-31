@@ -19,23 +19,31 @@ fn test_key(seed: u8) -> HybridSigningKey {
 struct RunningNode {
     node: Node,
     addr: SocketAddr,
-    task: tokio::task::JoinHandle<()>,
+    server_task: tokio::task::JoinHandle<()>,
+    gossip_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningNode {
-    async fn start(config: NodeConfig) -> Self {
-        let node = Node::open(&config).expect("open node");
+    async fn start(mut config: NodeConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        config.public_url = format!("http://{addr}");
+        let node = Node::open(&config).expect("open node");
+        let gossip_task = node.spawn_gossip_worker();
         let router = node.router();
-        let task = tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await;
         });
-        Self { node, addr, task }
+        Self {
+            node,
+            addr,
+            server_task,
+            gossip_task,
+        }
     }
 
     fn url(&self) -> String {
@@ -43,8 +51,12 @@ impl RunningNode {
     }
 
     async fn stop(self) {
-        self.task.abort();
-        let _ = self.task.await;
+        self.server_task.abort();
+        let _ = self.server_task.await;
+        if let Some(gossip_task) = self.gossip_task {
+            gossip_task.abort();
+            let _ = gossip_task.await;
+        }
         self.node.save_finalized_snapshot_on_shutdown();
         drop(self.node);
     }
@@ -183,6 +195,22 @@ async fn get_status(client: &Client, url: &str) -> StatusResponse {
         .unwrap()
 }
 
+async fn wait_for_tip(
+    client: &Client,
+    url: &str,
+    expected_height: u64,
+    expected_tip: nexus_chain::Hash,
+) -> StatusResponse {
+    for _ in 0..100 {
+        let status = get_status(client, url).await;
+        if status.height == expected_height && status.tip == expected_tip {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    get_status(client, url).await
+}
+
 #[tokio::test]
 async fn three_node_gossip_partition_reorg_and_snapshot_restart() {
     env::set_var("NEXUS_NODE_ADMIN_TOKEN", ADMIN_TOKEN);
@@ -224,38 +252,49 @@ async fn three_node_gossip_partition_reorg_and_snapshot_restart() {
         vec![node_a.url()],
     ))
     .await;
+    node_a
+        .node
+        .set_peers(vec![node_b.url(), node_c.url()])
+        .unwrap();
 
     let base_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
 
-    // 1. Mine block 1 on Node A; sync B & C -> all 3 nodes converge at height 1.
+    // 1. Mine block 1 on Node A; production gossip worker pushes to B & C without manual sync.
     publish_and_mine_real_block(&client, &node_a.url(), &owner, miner_a, 0, base_ts + 1).await;
-    node_b.node.sync_once().await;
-    node_c.node.sync_once().await;
     let status_a1 = get_status(&client, &node_a.url()).await;
-    let status_b1 = get_status(&client, &node_b.url()).await;
-    let status_c1 = get_status(&client, &node_c.url()).await;
+    let status_b1 = wait_for_tip(&client, &node_b.url(), 1, status_a1.tip).await;
+    let status_c1 = wait_for_tip(&client, &node_c.url(), 1, status_a1.tip).await;
     assert_eq!(status_a1.height, 1);
     assert_eq!(status_b1.tip, status_a1.tip);
     assert_eq!(status_c1.tip, status_a1.tip);
 
-    // 2. Partition: Node B mines a competing block 2 locally while Node A mines blocks 2 and 3.
+    // 2. Explicit partition: isolate Node B from A & C, then Node B mines competing block 2 locally
+    //    while Node A mines blocks 2 and 3 (Node C advances via gossip).
+    node_a.node.set_peers(vec![node_c.url()]).unwrap();
+    node_b.node.set_peers(vec![]).unwrap();
     publish_and_mine_real_block(&client, &node_b.url(), &owner, miner_b, 1, base_ts + 2).await;
+    assert_eq!(get_status(&client, &node_b.url()).await.height, 2);
     publish_and_mine_real_block(&client, &node_a.url(), &owner, miner_a, 1, base_ts + 3).await;
     publish_and_mine_real_block(&client, &node_a.url(), &owner, miner_a, 2, base_ts + 4).await;
 
-    // Heal partition within max_reorg_depth (2): Node B must reorg onto Node A's height 3 tip,
-    // and Node C must fast-forward to height 3.
-    node_b.node.sync_once().await;
-    node_c.node.sync_once().await;
     let status_a3 = get_status(&client, &node_a.url()).await;
-    let status_b3 = get_status(&client, &node_b.url()).await;
-    let status_c3 = get_status(&client, &node_c.url()).await;
     assert_eq!(status_a3.height, 3);
-    assert_eq!(status_b3.tip, status_a3.tip);
+    let status_c3 = wait_for_tip(&client, &node_c.url(), 3, status_a3.tip).await;
     assert_eq!(status_c3.tip, status_a3.tip);
+
+    // Heal partition within max_reorg_depth (2): restore Node B's peer link and run periodic sync
+    // so Node B reorgs onto Node A's height 3 tip.
+    node_a
+        .node
+        .set_peers(vec![node_b.url(), node_c.url()])
+        .unwrap();
+    node_b.node.set_peers(vec![node_a.url()]).unwrap();
+    node_b.node.sync_once().await;
+    let status_b3 = get_status(&client, &node_b.url()).await;
+    assert_eq!(status_b3.tip, status_a3.tip);
 
     // 3. Shutdown Node A (writes finalized snapshot at height 1) and restart from disk.
     let tip_before_restart = status_a3.tip;
@@ -361,6 +400,9 @@ async fn soak_multi_node_chaos_long() {
     ))
     .await;
 
+    node_a.node.set_peers(vec![node_b.url()]).unwrap();
+    node_b.node.set_peers(vec![node_c.url()]).unwrap();
+
     let base_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -375,13 +417,11 @@ async fn soak_multi_node_chaos_long() {
             base_ts + round + 1,
         )
         .await;
-        node_b.node.sync_once().await;
-        node_c.node.sync_once().await;
     }
 
     let status_a = get_status(&client, &node_a.url()).await;
-    let status_b = get_status(&client, &node_b.url()).await;
-    let status_c = get_status(&client, &node_c.url()).await;
+    let status_b = wait_for_tip(&client, &node_b.url(), rounds, status_a.tip).await;
+    let status_c = wait_for_tip(&client, &node_c.url(), rounds, status_a.tip).await;
     assert_eq!(status_a.height, rounds);
     assert_eq!(status_b.tip, status_a.tip);
     assert_eq!(status_c.tip, status_a.tip);

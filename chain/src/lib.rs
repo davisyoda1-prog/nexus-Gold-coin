@@ -387,6 +387,11 @@ pub enum NexusProofError {
     MemoryLayout(#[from] nexus_core::nvm::ViewError),
     #[error("the Nexus proof is invalid: {0}")]
     Verification(#[from] nexus_core::stwo::VerificationError),
+    #[error("job initialization requires {required_rows} RAM trace rows, exceeding the verifier cap of {max_rows}")]
+    RamTraceBudgetExceeded {
+        required_rows: usize,
+        max_rows: usize,
+    },
     #[error("proof verification aborted unexpectedly")]
     VerificationPanic,
 }
@@ -436,21 +441,49 @@ impl Drop for VerificationPermit<'_> {
 
 static VERIFICATION_GATE: VerificationGate = VerificationGate::new();
 
+fn validate_job_ram_budget(
+    elf: &nexus_core::nvm::ElfFile,
+    job: &Job,
+) -> Result<(), NexusProofError> {
+    const WORD_BYTES: usize = 4;
+    let max_rows = 1usize << nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE;
+    if u32::try_from(job.public_input.len()).is_err() {
+        return Err(NexusProofError::RamTraceBudgetExceeded {
+            required_rows: usize::MAX,
+            max_rows,
+        });
+    }
+    let padded_input_len = job.public_input.len().checked_next_multiple_of(WORD_BYTES);
+    // Count the mandatory initial RAM entries: two pointer words, input length word, exit code word,
+    // static ROM/RAM images, and padded public input.
+    let required_rows = WORD_BYTES
+        .checked_mul(4)
+        .and_then(|rows| rows.checked_add(elf.rom_image.len_bytes()))
+        .and_then(|rows| rows.checked_add(elf.ram_image.len_bytes()))
+        .and_then(|rows| padded_input_len.and_then(|input| rows.checked_add(input)));
+    match required_rows {
+        Some(rows) if rows <= max_rows => Ok(()),
+        other => Err(NexusProofError::RamTraceBudgetExceeded {
+            required_rows: other.unwrap_or(usize::MAX),
+            max_rows,
+        }),
+    }
+}
+
 impl UsefulWorkVerifier for NexusProofVerifier {
     type Error = NexusProofError;
 
     fn validate_job(&self, job: &Job) -> Result<(), Self::Error> {
-        match catch_unwind(AssertUnwindSafe(|| {
-            nexus_core::nvm::ElfFile::from_bytes_bounded(
+        match catch_unwind(AssertUnwindSafe(|| -> Result<(), NexusProofError> {
+            let elf = nexus_core::nvm::ElfFile::from_bytes_bounded(
                 &job.program,
                 MAX_ELF_DECODED_BYTES,
                 MAX_ELF_INSTRUCTIONS,
-            )
+            )?;
+            validate_job_ram_budget(&elf, job)?;
+            Ok(())
         })) {
-            Ok(result) => {
-                result?;
-                Ok(())
-            }
+            Ok(result) => result,
             Err(_) => Err(NexusProofError::VerificationPanic),
         }
     }
@@ -956,6 +989,16 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         expected_nonce: Nonce,
         available: Amount,
     ) -> Result<(), ChainError> {
+        self.validate_transaction_signature_and_economics(transaction, expected_nonce, available)?;
+        self.validate_job_if_publish(transaction)
+    }
+
+    pub fn validate_transaction_signature_and_economics(
+        &self,
+        transaction: &Transaction,
+        expected_nonce: Nonce,
+        available: Amount,
+    ) -> Result<(), ChainError> {
         transaction.verify_signature()?;
         let (transaction_chain, transaction_genesis) = match transaction {
             Transaction::Transfer { payload, .. } => (payload.chain_id, payload.genesis_hash),
@@ -967,6 +1010,15 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         if transaction_genesis != self.genesis_hash {
             return Err(ChainError::InvalidGenesisHash);
         }
+        self.validate_transaction_state_only(transaction, expected_nonce, available)
+    }
+
+    pub fn validate_transaction_state_only(
+        &self,
+        transaction: &Transaction,
+        expected_nonce: Nonce,
+        available: Amount,
+    ) -> Result<(), ChainError> {
         if transaction.nonce() != expected_nonce {
             return Err(ChainError::InvalidNonce {
                 expected: expected_nonce,
@@ -1008,10 +1060,22 @@ impl<V: UsefulWorkVerifier> Chain<V> {
                 required,
             });
         }
+        Ok(())
+    }
+
+    pub fn validate_job_if_publish(&self, transaction: &Transaction) -> Result<(), ChainError> {
         if let Transaction::PublishJob { payload, .. } = transaction {
             self.verifier
                 .validate_job(&payload.job)
                 .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Advances a chain by previously verified canonical blocks without repeating proof verification.
+    pub fn advance_trusted_blocks(&mut self, blocks: &[Arc<Block>]) -> Result<(), ChainError> {
+        for block in blocks {
+            self.apply_trusted_block(Arc::clone(block))?;
         }
         Ok(())
     }
@@ -2045,6 +2109,59 @@ mod tests {
         assert!(matches!(
             chain.validate_transaction(&no_funds),
             Err(ChainError::InsufficientBalance { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_job_whose_initial_ram_exceeds_verifier_trace_budget() {
+        let owner = key(14);
+        let chain = Chain::new(genesis(Address::from(&owner)), NexusProofVerifier).unwrap();
+        let elf_bytes = include_bytes!("../../vm/test/fib_10.elf").to_vec();
+        let max_rows = 1usize << nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE;
+
+        let oversized_input_job = Job {
+            program: elf_bytes.clone(),
+            public_input: vec![0_u8; max_rows + 1],
+            exit_code: 0,
+        };
+        assert!(matches!(
+            NexusProofVerifier.validate_job(&oversized_input_job),
+            Err(NexusProofError::RamTraceBudgetExceeded { .. })
+        ));
+        let tx = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            oversized_input_job,
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.validate_transaction(&tx),
+            Err(ChainError::InvalidJobProgram(message)) if message.contains("RAM trace rows")
+        ));
+
+        // Even a smaller public input must fail if static images + metadata + input exceed max_rows.
+        let elf = nexus_core::nvm::ElfFile::from_bytes(&elf_bytes).unwrap();
+        let overhead = 16 + elf.rom_image.len_bytes() + elf.ram_image.len_bytes();
+        let boundary_input = max_rows - overhead;
+        let boundary_job = Job {
+            program: elf_bytes.clone(),
+            public_input: vec![0_u8; boundary_input],
+            exit_code: 0,
+        };
+        assert!(NexusProofVerifier.validate_job(&boundary_job).is_ok());
+
+        let over_boundary_job = Job {
+            program: elf_bytes,
+            public_input: vec![0_u8; boundary_input + 1],
+            exit_code: 0,
+        };
+        assert!(matches!(
+            NexusProofVerifier.validate_job(&over_boundary_job),
+            Err(NexusProofError::RamTraceBudgetExceeded { .. })
         ));
     }
 }

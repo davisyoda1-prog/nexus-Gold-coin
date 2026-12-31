@@ -179,6 +179,26 @@ impl PartialEq for ParserError {
             | (Self::MissingPrecompile(a), Self::MissingPrecompile(b)) => a == b,
             (Self::ParseIntError(a), Self::ParseIntError(b)) => a == b,
             (Self::Utf8Error(a), Self::Utf8Error(b)) => a == b,
+            (
+                Self::MemorySpanExceedsLimit {
+                    max_bytes: a_max,
+                    actual_bytes: a_actual,
+                },
+                Self::MemorySpanExceedsLimit {
+                    max_bytes: b_max,
+                    actual_bytes: b_actual,
+                },
+            ) => a_max == b_max && a_actual == b_actual,
+            (
+                Self::InstructionCountExceedsLimit {
+                    max_instructions: a_max,
+                    actual_instructions: a_actual,
+                },
+                Self::InstructionCountExceedsLimit {
+                    max_instructions: b_max,
+                    actual_instructions: b_actual,
+                },
+            ) => a_max == b_max && a_actual == b_actual,
             (Self::ResourceLimitExceeded(a), Self::ResourceLimitExceeded(b)) => a == b,
             // The remaining variants carry no data and already have matching discriminants.
             _ => true,
@@ -207,6 +227,46 @@ mod tests {
         assert_ne!(
             ParserError::InvalidSegmentAddress,
             ParserError::ResourceLimitExceeded("segment bytes")
+        );
+        assert_eq!(
+            ParserError::MemorySpanExceedsLimit {
+                max_bytes: 1024,
+                actual_bytes: 2048,
+            },
+            ParserError::MemorySpanExceedsLimit {
+                max_bytes: 1024,
+                actual_bytes: 2048,
+            }
+        );
+        assert_ne!(
+            ParserError::MemorySpanExceedsLimit {
+                max_bytes: 1024,
+                actual_bytes: 2048,
+            },
+            ParserError::MemorySpanExceedsLimit {
+                max_bytes: 1024,
+                actual_bytes: 4096,
+            }
+        );
+        assert_eq!(
+            ParserError::InstructionCountExceedsLimit {
+                max_instructions: 100,
+                actual_instructions: 200,
+            },
+            ParserError::InstructionCountExceedsLimit {
+                max_instructions: 100,
+                actual_instructions: 200,
+            }
+        );
+        assert_ne!(
+            ParserError::InstructionCountExceedsLimit {
+                max_instructions: 100,
+                actual_instructions: 200,
+            },
+            ParserError::InstructionCountExceedsLimit {
+                max_instructions: 100,
+                actual_instructions: 300,
+            }
         );
     }
 

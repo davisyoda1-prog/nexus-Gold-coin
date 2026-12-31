@@ -128,9 +128,30 @@ function resetTelemetry(message) {
   jobsList.append(empty);
 }
 
+function clearScheduledRefresh() {
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
+function scheduleNextRefresh(connGen, endpoint) {
+  clearScheduledRefresh();
+  if (connGen !== connectionGeneration || activeEndpoint !== endpoint) {
+    return;
+  }
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    if (connGen === connectionGeneration && activeEndpoint === endpoint) {
+      refreshTelemetry();
+    }
+  }, 15000);
+}
+
 async function refreshTelemetry() {
   const endpoint = activeEndpoint;
   if (!endpoint) return;
+  clearScheduledRefresh();
   const connGen = connectionGeneration;
   const refGen = ++refreshGeneration;
   const isStale = () =>
@@ -168,6 +189,10 @@ async function refreshTelemetry() {
     if (isStale()) return;
     setStatus("error", error.name === "AbortError" ? "Request timed out" : `Unavailable: ${error.message}`);
     setText("blocks-updated", "Connection failed");
+  } finally {
+    if (!isStale()) {
+      scheduleNextRefresh(connGen, endpoint);
+    }
   }
 }
 
@@ -236,26 +261,27 @@ function connectTo(rawUrl) {
   const normalized = normalizeEndpoint(rawUrl);
   connectionGeneration += 1;
   refreshGeneration += 1;
+  clearScheduledRefresh();
   activeEndpoint = normalized;
   localStorage.setItem(STORAGE_KEY, normalized);
   document.getElementById("endpoint-input").value = normalized;
   setStatus("idle", "Connecting…");
-  if (refreshTimer) clearInterval(refreshTimer);
-  refreshTimer = setInterval(refreshTelemetry, 15000);
+  resetTelemetry("Connecting…");
+  document.getElementById("account-output").textContent = "";
+  document.getElementById("claim-output").textContent = "";
   return refreshTelemetry();
 }
 
 function disconnect() {
   connectionGeneration += 1;
   refreshGeneration += 1;
+  clearScheduledRefresh();
   activeEndpoint = null;
   localStorage.removeItem(STORAGE_KEY);
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
-    refreshTimer = null;
-  }
   setStatus("idle", "Awaiting explorer endpoint");
   resetTelemetry("Not connected");
+  document.getElementById("account-output").textContent = "";
+  document.getElementById("claim-output").textContent = "";
 }
 
 document.getElementById("endpoint-form").addEventListener("submit", async (event) => {
@@ -280,12 +306,17 @@ document.getElementById("disconnect-btn").addEventListener("click", disconnect);
 document.getElementById("account-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const output = document.getElementById("account-output");
+  const connGen = connectionGeneration;
+  const endpoint = activeEndpoint;
+  const isStale = () => connGen !== connectionGeneration || activeEndpoint !== endpoint;
   output.textContent = "Querying…";
   try {
     const address = validateAddress(document.getElementById("account-address").value);
-    const account = await fetchJson(`/api/accounts/${encodeURIComponent(address)}`);
+    const account = await fetchJsonFrom(endpoint, `/api/accounts/${encodeURIComponent(address)}`);
+    if (isStale()) return;
     output.textContent = `${formatNxg(account.balance)} · next nonce ${account.next_nonce}`;
   } catch (error) {
+    if (isStale()) return;
     output.textContent = error.message;
   }
 });
@@ -293,15 +324,20 @@ document.getElementById("account-form").addEventListener("submit", async (event)
 document.getElementById("claim-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const output = document.getElementById("claim-output");
+  const connGen = connectionGeneration;
+  const endpoint = activeEndpoint;
+  const isStale = () => connGen !== connectionGeneration || activeEndpoint !== endpoint;
   output.textContent = "Submitting claim…";
   try {
     const address = validateAddress(document.getElementById("claim-address").value);
-    const claim = await fetchJson("/api/faucet/claim", {
+    const claim = await fetchJsonFrom(endpoint, "/api/faucet/claim", {
       method: "POST",
       body: JSON.stringify({ address }),
     });
+    if (isStale()) return;
     output.textContent = `${formatNxg(claim.amount)} submitted · tx ${shortHex(claim.transaction_id)}`;
   } catch (error) {
+    if (isStale()) return;
     output.textContent = error.message;
   }
 });

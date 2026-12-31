@@ -278,17 +278,15 @@ impl BlockStore {
         postcard::from_bytes(&bytes).ok()
     }
 
-    fn save_snapshot(&mut self, snapshot: &ChainSnapshot) -> Result<(), NodeError> {
-        if self.broken {
-            return Err(NodeError::CorruptBlockLog(
-                "block store requires restart after an incomplete rollback".into(),
-            ));
-        }
+    fn prepare_snapshot_file(
+        snapshot_path: &Path,
+        snapshot: &ChainSnapshot,
+    ) -> Result<PathBuf, NodeError> {
         let bytes = postcard::to_stdvec(snapshot)?;
         if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(NodeError::BlockTooLarge(bytes.len()));
         }
-        let temporary_path = self.snapshot_path.with_extension("postcard.tmp");
+        let temporary_path = snapshot_path.with_extension("postcard.tmp");
         let mut options = OpenOptions::new();
         options.create(true).truncate(true).write(true);
         #[cfg(unix)]
@@ -299,28 +297,62 @@ impl BlockStore {
         let mut temporary = options.open(&temporary_path)?;
         temporary.write_all(&bytes)?;
         temporary.sync_all()?;
-        drop(temporary);
-        fs::rename(&temporary_path, &self.snapshot_path)?;
+        Ok(temporary_path)
+    }
+
+    fn commit_prepared_snapshot(
+        &mut self,
+        temporary_path: &Path,
+        snapshot_height: u64,
+    ) -> Result<(), NodeError> {
+        if self.broken {
+            let _ = fs::remove_file(temporary_path);
+            return Err(NodeError::CorruptBlockLog(
+                "block store requires restart after an incomplete rollback".into(),
+            ));
+        }
+        fs::rename(temporary_path, &self.snapshot_path)?;
         if let Some(parent) = self.snapshot_path.parent() {
             if !parent.as_os_str().is_empty() {
                 File::open(parent)?.sync_all()?;
             }
         }
-        self.last_snapshot_height = snapshot.height();
+        self.last_snapshot_height = snapshot_height;
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn save_snapshot(&mut self, snapshot: &ChainSnapshot) -> Result<(), NodeError> {
+        if self.broken {
+            return Err(NodeError::CorruptBlockLog(
+                "block store requires restart after an incomplete rollback".into(),
+            ));
+        }
+        let temporary_path = Self::prepare_snapshot_file(&self.snapshot_path, snapshot)?;
+        self.commit_prepared_snapshot(&temporary_path, snapshot.height())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn replay<V: UsefulWorkVerifier + Clone>(
         &mut self,
         genesis: Genesis,
         verifier: V,
         replay_from_genesis: bool,
     ) -> Result<Chain<V>, NodeError> {
+        let (chain, _) = self.replay_with_finalized(genesis, verifier, replay_from_genesis)?;
+        Ok(chain)
+    }
+
+    fn replay_with_finalized<V: UsefulWorkVerifier + Clone>(
+        &mut self,
+        genesis: Genesis,
+        verifier: V,
+        replay_from_genesis: bool,
+    ) -> Result<(Chain<V>, Chain<V>), NodeError> {
         let blocks = self.read_all_blocks()?;
+        let finalized_height = (blocks.len() as u64).saturating_sub(genesis.config.max_reorg_depth);
         if !replay_from_genesis {
             if let Some(snapshot) = self.load_snapshot() {
-                let finalized_height =
-                    (blocks.len() as u64).saturating_sub(genesis.config.max_reorg_depth);
                 let snap_height = snapshot.height() as usize;
                 if snapshot.height() > 0
                     && snapshot.height() <= finalized_height
@@ -334,8 +366,18 @@ impl BlockStore {
                         prefix,
                     ) {
                         Ok(mut chain) => {
-                            for block in blocks.iter().skip(snap_height).cloned() {
+                            let mut finalized_chain = None;
+                            if (snap_height as u64) == finalized_height {
+                                finalized_chain = Some(chain.clone());
+                            }
+                            for (offset, block) in
+                                blocks.iter().skip(snap_height).cloned().enumerate()
+                            {
                                 chain.replay_block(block)?;
+                                let height = (snap_height + offset + 1) as u64;
+                                if height == finalized_height {
+                                    finalized_chain = Some(chain.clone());
+                                }
                             }
                             self.last_snapshot_height = snap_height as u64;
                             info!(
@@ -343,7 +385,11 @@ impl BlockStore {
                                 tip_height = chain.height(),
                                 "restored chain from verified finalized state snapshot"
                             );
-                            return Ok(chain);
+                            let finalized = match finalized_chain {
+                                Some(finalized) => finalized,
+                                None => chain.prefix_clone(finalized_height)?,
+                            };
+                            return Ok((chain, finalized));
                         }
                         Err(error) => {
                             warn!(%error, "ignoring invalid state snapshot; replaying from genesis");
@@ -353,10 +399,22 @@ impl BlockStore {
             }
         }
         let mut chain = Chain::new(genesis, verifier)?;
-        for block in blocks {
+        let mut finalized_chain = if finalized_height == 0 {
+            Some(chain.clone())
+        } else {
+            None
+        };
+        for (index, block) in blocks.into_iter().enumerate() {
             chain.replay_block(block)?;
+            if (index as u64 + 1) == finalized_height {
+                finalized_chain = Some(chain.clone());
+            }
         }
-        Ok(chain)
+        let finalized = match finalized_chain {
+            Some(finalized) => finalized,
+            None => chain.prefix_clone(finalized_height)?,
+        };
+        Ok((chain, finalized))
     }
 
     fn append_blocks(&mut self, blocks: &[Block]) -> Result<(), NodeError> {
@@ -744,6 +802,8 @@ struct QueuedGossipItem {
 
 struct NodeInner {
     chain: Mutex<Chain<NexusProofVerifier>>,
+    finalized_chain: Mutex<Chain<NexusProofVerifier>>,
+    snapshot_path: PathBuf,
     store: Mutex<BlockStore>,
     transactions: Mutex<TransactionPool>,
     work: Mutex<WorkPool>,
@@ -754,7 +814,6 @@ struct NodeInner {
     rpc_rate_limit_per_minute: u32,
     rpc_timeout: Duration,
     rpc_max_concurrent_requests: usize,
-    minimum_job_bounty: u64,
     blocking_semaphore: Arc<Semaphore>,
     public_expensive_semaphore: Arc<Semaphore>,
     job_admission_semaphore: Arc<Semaphore>,
@@ -803,7 +862,12 @@ impl Node {
             ));
         }
         let mut store = BlockStore::open(&config.data_dir)?;
-        let chain = store.replay(config.genesis()?, NexusProofVerifier, replay_from_genesis)?;
+        let snapshot_path = store.snapshot_path.clone();
+        let (chain, finalized_chain) = store.replay_with_finalized(
+            config.genesis()?,
+            NexusProofVerifier,
+            replay_from_genesis,
+        )?;
         let peers = config
             .peers
             .iter()
@@ -819,6 +883,8 @@ impl Node {
         Ok(Self {
             inner: Arc::new(NodeInner {
                 chain: Mutex::new(chain),
+                finalized_chain: Mutex::new(finalized_chain),
+                snapshot_path,
                 store: Mutex::new(store),
                 transactions: Mutex::new(TransactionPool::default()),
                 work: Mutex::new(WorkPool::default()),
@@ -829,7 +895,6 @@ impl Node {
                 rpc_rate_limit_per_minute: config.rpc_rate_limit_per_minute,
                 rpc_timeout: Duration::from_secs(config.rpc_timeout_seconds),
                 rpc_max_concurrent_requests: config.rpc_max_concurrent_requests,
-                minimum_job_bounty: config.minimum_job_bounty,
                 // A single configured slot needs one additional slot so work
                 // verification cannot monopolize all shared blocking capacity.
                 blocking_semaphore: Arc::new(Semaphore::new(
@@ -1014,25 +1079,27 @@ impl Node {
         };
         let hash = staged.add_block(block.clone())?;
 
-        let mut chain = self.lock_chain()?;
-        if chain.tip() != expected_tip {
-            return Err(NodeError::Chain(ChainError::InvalidParent));
+        {
+            let mut chain = self.lock_chain()?;
+            if chain.tip() != expected_tip {
+                return Err(NodeError::Chain(ChainError::InvalidParent));
+            }
+            let mut store = self.lock_store()?;
+            store.append_blocks(&[block])?;
+            *chain = staged;
+            self.inner
+                .metrics
+                .accepted_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            let mut transactions = self.lock_transactions()?;
+            for id in included_transactions {
+                transactions.remove(&id);
+            }
+            transactions.revalidate(&chain);
+            let mut work = self.lock_work()?;
+            work.retain_valid(&chain, &transactions);
         }
-        let mut store = self.lock_store()?;
-        store.append_blocks(&[block])?;
-        *chain = staged;
-        self.maybe_checkpoint_finalized(&chain, &mut store, false);
-        self.inner
-            .metrics
-            .accepted_blocks
-            .fetch_add(1, Ordering::Relaxed);
-        let mut transactions = self.lock_transactions()?;
-        for id in included_transactions {
-            transactions.remove(&id);
-        }
-        transactions.revalidate(&chain);
-        let mut work = self.lock_work()?;
-        work.retain_valid(&chain, &transactions);
+        self.maybe_checkpoint_finalized(false);
         Ok(hash)
     }
 
@@ -1044,68 +1111,70 @@ impl Node {
         suffix: Vec<Block>,
         expected_tip: Hash,
     ) -> Result<bool, NodeError> {
-        let mut chain = self.lock_chain()?;
-        if chain.tip() != expected_local_tip {
-            return Ok(false);
-        }
-        let reorg_depth = chain.height().saturating_sub(common_height);
-        if reorg_depth > chain.max_reorg_depth() {
-            return Err(NodeError::Chain(ChainError::ReorgTooDeep {
-                maximum: chain.max_reorg_depth(),
-                actual: reorg_depth,
-            }));
-        }
-        if candidate.height() <= chain.height() {
-            return Ok(false);
-        }
-        if candidate.tip() != expected_tip {
-            return Err(NodeError::InvalidPeerChain(
-                "candidate tip does not match advertised tip".into(),
-            ));
-        }
-        let displaced = chain
-            .blocks()
-            .get(common_height as usize..)
-            .unwrap_or_default()
-            .to_vec();
-        let mut store = self.lock_store()?;
-        if common_height == chain.height() {
-            store.append_blocks(&suffix)?;
-        } else {
-            store.replace(candidate.blocks())?;
-        }
-        *chain = candidate;
-        self.maybe_checkpoint_finalized(&chain, &mut store, false);
+        {
+            let mut chain = self.lock_chain()?;
+            if chain.tip() != expected_local_tip {
+                return Ok(false);
+            }
+            let reorg_depth = chain.height().saturating_sub(common_height);
+            if reorg_depth > chain.max_reorg_depth() {
+                return Err(NodeError::Chain(ChainError::ReorgTooDeep {
+                    maximum: chain.max_reorg_depth(),
+                    actual: reorg_depth,
+                }));
+            }
+            if candidate.height() <= chain.height() {
+                return Ok(false);
+            }
+            if candidate.tip() != expected_tip {
+                return Err(NodeError::InvalidPeerChain(
+                    "candidate tip does not match advertised tip".into(),
+                ));
+            }
+            let displaced = chain
+                .blocks()
+                .get(common_height as usize..)
+                .unwrap_or_default()
+                .to_vec();
+            let mut store = self.lock_store()?;
+            if common_height == chain.height() {
+                store.append_blocks(&suffix)?;
+            } else {
+                store.replace(candidate.blocks())?;
+            }
+            *chain = candidate;
 
-        let included_transactions: BTreeSet<Hash> = suffix
-            .iter()
-            .flat_map(|block| block.transactions.iter())
-            .map(Transaction::id)
-            .collect::<Result<_, _>>()?;
-        let mut transactions = self.lock_transactions()?;
-        for id in &included_transactions {
-            transactions.remove(id);
-        }
-        let mut displaced_txs = Vec::new();
-        for block in displaced {
-            for tx in &block.transactions {
-                displaced_txs.push(tx.clone());
+            let included_transactions: BTreeSet<Hash> = suffix
+                .iter()
+                .flat_map(|block| block.transactions.iter())
+                .map(Transaction::id)
+                .collect::<Result<_, _>>()?;
+            let mut transactions = self.lock_transactions()?;
+            for id in &included_transactions {
+                transactions.remove(id);
             }
-        }
-        displaced_txs.sort_by_key(|tx| (tx.sender(), tx.nonce()));
-        for tx in displaced_txs {
-            let id = tx.id()?;
-            if !included_transactions.contains(&id)
-                && !transactions.contains_key(&id)
-                && !transactions.has_pending_nonce_conflict(id, &tx)
-                && validate_pending_nonce_chain(&chain, &transactions, &tx).is_ok()
-            {
-                let _ = transactions.insert(id, tx);
+            let mut displaced_txs = Vec::new();
+            for block in displaced {
+                for tx in &block.transactions {
+                    displaced_txs.push(tx.clone());
+                }
             }
+            displaced_txs.sort_by_key(|tx| (tx.sender(), tx.nonce()));
+            for tx in displaced_txs {
+                let id = tx.id()?;
+                if !included_transactions.contains(&id)
+                    && !transactions.contains_key(&id)
+                    && !transactions.has_pending_nonce_conflict(id, &tx)
+                    && validate_pending_nonce_chain_state_only(&chain, &transactions, &tx).is_ok()
+                {
+                    let _ = transactions.insert(id, tx);
+                }
+            }
+            transactions.revalidate(&chain);
+            let mut work = self.lock_work()?;
+            work.retain_valid(&chain, &transactions);
         }
-        transactions.revalidate(&chain);
-        let mut work = self.lock_work()?;
-        work.retain_valid(&chain, &transactions);
+        self.maybe_checkpoint_finalized(false);
         Ok(true)
     }
 
@@ -1571,41 +1640,121 @@ impl Node {
         }
     }
 
-    fn maybe_checkpoint_finalized(
-        &self,
-        chain: &Chain<NexusProofVerifier>,
-        store: &mut BlockStore,
-        force: bool,
-    ) {
-        let finalized_height = chain.height().saturating_sub(chain.max_reorg_depth());
-        if finalized_height == 0 || finalized_height <= store.last_snapshot_height {
-            return;
-        }
-        if !force
-            && finalized_height.saturating_sub(store.last_snapshot_height)
-                < SNAPSHOT_INTERVAL_BLOCKS
-        {
-            return;
-        }
-        let Ok(prefix) = chain.prefix_clone(finalized_height) else {
+    fn maybe_checkpoint_finalized(&self, force: bool) {
+        let Ok(mut finalized_chain) = self.inner.finalized_chain.lock() else {
             return;
         };
-        let Ok(snapshot) = prefix.export_snapshot() else {
+        let (delta, reset_prefix) = {
+            let Ok(chain) = self.lock_chain() else {
+                return;
+            };
+            let Ok(store) = self.lock_store() else {
+                return;
+            };
+            let finalized_height = chain.height().saturating_sub(chain.max_reorg_depth());
+            if finalized_height == 0 || finalized_height <= store.last_snapshot_height {
+                return;
+            }
+            if !force
+                && finalized_height.saturating_sub(store.last_snapshot_height)
+                    < SNAPSHOT_INTERVAL_BLOCKS
+            {
+                return;
+            }
+            let retained_height = finalized_chain.height();
+            let retained_matches = retained_height <= finalized_height
+                && if retained_height == 0 {
+                    finalized_chain.tip() == chain.genesis_hash()
+                } else {
+                    chain
+                        .block_at(retained_height)
+                        .and_then(|block| block.hash().ok())
+                        == Some(finalized_chain.tip())
+                };
+            if retained_matches {
+                (
+                    chain.blocks()[retained_height as usize..finalized_height as usize].to_vec(),
+                    None,
+                )
+            } else {
+                (Vec::new(), chain.prefix_clone(finalized_height).ok())
+            }
+        };
+
+        if let Some(reanchored) = reset_prefix {
+            *finalized_chain = reanchored;
+        } else if let Err(error) = finalized_chain.advance_trusted_blocks(&delta) {
+            warn!(%error, "failed to advance retained finalized state");
+            return;
+        }
+        let Ok(snapshot) = finalized_chain.export_snapshot() else {
             return;
         };
-        if let Err(error) = store.save_snapshot(&snapshot) {
-            warn!(%error, finalized_height, "failed to save finalized state snapshot");
+        let temporary_path =
+            match BlockStore::prepare_snapshot_file(&self.inner.snapshot_path, &snapshot) {
+                Ok(path) => path,
+                Err(error) => {
+                    warn!(
+                        %error,
+                        finalized_height = snapshot.height(),
+                        "failed to prepare finalized state snapshot"
+                    );
+                    return;
+                }
+            };
+
+        let Ok(chain) = self.lock_chain() else {
+            let _ = fs::remove_file(&temporary_path);
+            return;
+        };
+        let Ok(mut store) = self.lock_store() else {
+            let _ = fs::remove_file(&temporary_path);
+            return;
+        };
+        let consistent = chain.height() >= snapshot.height()
+            && chain
+                .block_at(snapshot.height())
+                .and_then(|block| block.hash().ok())
+                == Some(snapshot.tip_hash())
+            && snapshot.height() > store.last_snapshot_height;
+        if !consistent {
+            let _ = fs::remove_file(&temporary_path);
+            return;
+        }
+        if let Err(error) = store.commit_prepared_snapshot(&temporary_path, snapshot.height()) {
+            warn!(
+                %error,
+                finalized_height = snapshot.height(),
+                "failed to commit finalized state snapshot"
+            );
         }
     }
 
     pub fn save_finalized_snapshot_on_shutdown(&self) {
-        let Ok(chain) = self.lock_chain() else {
-            return;
-        };
-        let Ok(mut store) = self.lock_store() else {
-            return;
-        };
-        self.maybe_checkpoint_finalized(&chain, &mut store, true);
+        self.maybe_checkpoint_finalized(true);
+    }
+
+    pub fn spawn_gossip_worker(&self) -> Option<task::JoinHandle<()>> {
+        let mut slot = self.inner.gossip_rx.lock().ok()?;
+        let rx = slot.take()?;
+        let gossip_node = self.clone();
+        Some(tokio::spawn(async move {
+            gossip_node.run_gossip_worker(rx).await;
+        }))
+    }
+
+    pub fn set_peers(&self, peers: Vec<String>) -> Result<(), NodeError> {
+        let normalized: BTreeSet<String> = peers
+            .into_iter()
+            .map(|peer| normalize_peer(&peer))
+            .collect::<Result<_, _>>()?;
+        let mut guard = self
+            .inner
+            .peers
+            .write()
+            .map_err(|_| NodeError::Internal("peer lock poisoned".into()))?;
+        *guard = normalized;
+        Ok(())
     }
 
     fn record_finality_conflict(
@@ -1691,14 +1840,7 @@ pub async fn serve_with_options(
 ) -> Result<(), NodeError> {
     let node = Node::open_with_options(&config, replay_from_genesis)?;
     let listener = TcpListener::bind(config.listen).await?;
-    if let Ok(mut slot) = node.inner.gossip_rx.lock() {
-        if let Some(rx) = slot.take() {
-            let gossip_node = node.clone();
-            tokio::spawn(async move {
-                gossip_node.run_gossip_worker(rx).await;
-            });
-        }
-    }
+    let _gossip_task = node.spawn_gossip_worker();
     let sync_node = node.clone();
     let sync_interval = config.sync_interval_seconds.max(1);
     tokio::spawn(async move {
@@ -2363,60 +2505,25 @@ async fn submit_transaction(
                 return Ok(InsertOutcome::Conflict);
             }
         }
-        // This is an RPC admission policy, not a consensus or replay rule.
+        let chain_snapshot = query_node.lock_chain()?.clone();
+        // Validate signatures, chain/genesis bindings, economics, and job ELF/RAM limits
+        // against a pointer-shared chain snapshot outside the canonical chain mutex.
         if let Transaction::PublishJob { payload, .. } = &transaction {
-            // Transaction::verify_signature is private. This relies on
-            // validate_transaction_with_state checking signature, chain and
-            // genesis before nonce, and nonce before its unbounded parser.
-            // The admission test checks a forged over-budget job to guard that order.
-            let (auth, confirmed_balance) = {
-                let chain = query_node.lock_chain()?;
-                (
-                    chain.validate_transaction_with_state(&transaction, transaction.nonce() ^ 1, 0),
-                    chain.balance(transaction.sender()),
-                )
-            };
-            if !matches!(auth, Err(ChainError::InvalidNonce { .. })) {
+            let auth = chain_snapshot.validate_transaction_signature_and_economics(
+                &transaction,
+                transaction.nonce(),
+                chain_snapshot.balance(transaction.sender()),
+            );
+            if let Err(error) = auth {
                 query_node
                     .inner
                     .metrics
                     .rejected_transactions
                     .fetch_add(1, Ordering::Relaxed);
-                return match auth {
-                    Err(error) => Err(error.into()),
-                    Ok(()) => Err(NodeError::Internal(
-                        "signature precheck unexpectedly succeeded".into(),
-                    )),
-                };
+                return Err(error.into());
             }
             if !payload.job.program.is_empty() {
-                let minimum = query_node.inner.minimum_job_bounty;
-                if payload.bounty < minimum {
-                    query_node
-                        .inner
-                        .metrics
-                        .rejected_transactions
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(ChainError::BountyTooSmall {
-                        minimum,
-                        actual: payload.bounty,
-                    }
-                    .into());
-                }
-                // Pending outgoing transactions cannot increase the balance,
-                // so this is a safe upper bound even for pending nonces.
-                let required = payload.bounty.checked_add(payload.fee);
-                let balance_error = match required {
-                    None => Some(ChainError::AmountOverflow),
-                    Some(required) if confirmed_balance < required => {
-                        Some(ChainError::InsufficientBalance {
-                            available: confirmed_balance,
-                            required,
-                        })
-                    }
-                    Some(_) => None,
-                };
-                if let Some(error) = balance_error {
+                if let Err(error) = chain_snapshot.validate_job_if_publish(&transaction) {
                     query_node
                         .inner
                         .metrics
@@ -2424,40 +2531,40 @@ async fn submit_transaction(
                         .fetch_add(1, Ordering::Relaxed);
                     return Err(error.into());
                 }
-                let result = std::panic::catch_unwind(|| {
-                    nexus_core::nvm::ElfFile::from_bytes_untrusted(&payload.job.program)
-                });
-                let error = match result {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(error)) => Some(error.to_string()),
-                    Err(_) => Some("program validation aborted unexpectedly".into()),
-                };
-                if let Some(error) = error {
-                    query_node
-                        .inner
-                        .metrics
-                        .rejected_transactions
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(ChainError::InvalidJobProgram(error).into());
-                }
             }
+        } else if let Err(error) = chain_snapshot.validate_transaction_signature_and_economics(
+            &transaction,
+            transaction.nonce(),
+            chain_snapshot.balance(transaction.sender()),
+        ) {
+            query_node
+                .inner
+                .metrics
+                .rejected_transactions
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error.into());
         }
+
         let chain = query_node.lock_chain()?;
-        let transactions = query_node.lock_transactions()?;
+        let mut transactions = query_node.lock_transactions()?;
         if transactions.contains_key(&id) {
             return Ok(InsertOutcome::Duplicate(id));
         }
         if transactions.has_pending_nonce_conflict(id, &transaction) {
             return Ok(InsertOutcome::Conflict);
         }
-        drop(transactions);
 
-        if let Err(error) = chain.validate_transaction(&transaction) {
+        let sender = transaction.sender();
+        if let Err(error) = chain.validate_transaction_state_only(
+            &transaction,
+            chain.next_nonce(sender),
+            chain.balance(sender),
+        ) {
             let mut valid_pending_chain = false;
             if matches!(error, ChainError::InvalidNonce { .. }) {
-                let transactions = query_node.lock_transactions()?;
                 valid_pending_chain =
-                    validate_pending_nonce_chain(&chain, &transactions, &transaction).is_ok();
+                    validate_pending_nonce_chain_state_only(&chain, &transactions, &transaction)
+                        .is_ok();
             }
             if !valid_pending_chain {
                 query_node
@@ -2467,13 +2574,6 @@ async fn submit_transaction(
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(error.into());
             }
-        }
-        let mut transactions = query_node.lock_transactions()?;
-        if transactions.contains_key(&id) {
-            return Ok(InsertOutcome::Duplicate(id));
-        }
-        if transactions.has_pending_nonce_conflict(id, &transaction) {
-            return Ok(InsertOutcome::Conflict);
         }
         match transactions.insert(id, transaction) {
             Ok(_) => {
@@ -2506,7 +2606,22 @@ async fn submit_transaction(
     }
 }
 
+#[cfg(test)]
 fn validate_pending_nonce_chain(
+    chain: &Chain<NexusProofVerifier>,
+    transactions: &TransactionPool,
+    candidate: &Transaction,
+) -> Result<(), ChainError> {
+    chain.validate_transaction_signature_and_economics(
+        candidate,
+        candidate.nonce(),
+        chain.balance(candidate.sender()),
+    )?;
+    chain.validate_job_if_publish(candidate)?;
+    validate_pending_nonce_chain_state_only(chain, transactions, candidate)
+}
+
+fn validate_pending_nonce_chain_state_only(
     chain: &Chain<NexusProofVerifier>,
     transactions: &TransactionPool,
     candidate: &Transaction,
@@ -2533,7 +2648,7 @@ fn validate_pending_nonce_chain(
             .checked_add(1)
             .ok_or(ChainError::AmountOverflow)?;
     }
-    chain.validate_transaction_with_state(candidate, expected_nonce, available)
+    chain.validate_transaction_state_only(candidate, expected_nonce, available)
 }
 
 fn transaction_cost(transaction: &Transaction) -> Result<u64, ChainError> {
