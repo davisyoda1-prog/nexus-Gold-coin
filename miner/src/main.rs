@@ -13,8 +13,8 @@ use std::{
 
 use clap::Parser;
 use nexus_chain::{
-    Address, Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, UsefulWorkVerifier,
-    WorkClaim, WorkContext,
+    Address, Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, Transaction,
+    UsefulWorkVerifier, WorkClaim, WorkContext,
 };
 use nexus_wallet::EncryptedWallet;
 use reqwest::Client;
@@ -193,7 +193,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let expected_chain_id = Hash::digest(config.network_name.as_bytes());
-    let status: StatusResponse = get_json(&client, &format!("{node_url}/v1/status")).await?;
+    let status: StatusResponse = get_json(
+        &client,
+        &format!("{node_url}/v1/status"),
+        MAX_STATUS_RESPONSE_BYTES,
+    )
+    .await?;
     if status.chain_id != expected_chain_id {
         return Err(MinerError::Configuration(
             "configured node belongs to a different Nexus Gold network".into(),
@@ -254,8 +259,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 impl Miner {
     async fn mine_once(&mut self) -> Result<(), MinerError> {
-        let status: StatusResponse =
-            get_json(&self.client, &format!("{}/v1/status", self.node_url)).await?;
+        let status: StatusResponse = get_json(
+            &self.client,
+            &format!("{}/v1/status", self.node_url),
+            MAX_STATUS_RESPONSE_BYTES,
+        )
+        .await?;
         if status.chain_id != self.chain_id || status.genesis_hash != self.genesis_hash {
             return Err(MinerError::Configuration(
                 "node network or genesis changed unexpectedly".into(),
@@ -272,6 +281,7 @@ impl Miner {
                     "{}/v1/jobs?offset={offset}&limit={PAGE_LIMIT}",
                     self.node_url
                 ),
+                MAX_JOBS_LIST_RESPONSE_BYTES,
             )
             .await?;
             let count = page.len();
@@ -291,9 +301,28 @@ impl Miner {
             return Ok(());
         };
         let id = hex::encode(job.id.0);
-        let pending: PendingJobInfo =
-            get_json(&self.client, &format!("{}/v1/jobs/{id}", self.node_url)).await?;
+        let max_job_response_bytes = self
+            .config
+            .max_program_bytes
+            .saturating_add(self.config.max_public_input_bytes)
+            .saturating_add(MAX_JOB_OVERHEAD_BYTES);
+        let pending: PendingJobInfo = get_json(
+            &self.client,
+            &format!("{}/v1/jobs/{id}", self.node_url),
+            max_job_response_bytes,
+        )
+        .await?;
         if let Err(error) = self.validate_job_size(&pending) {
+            self.defer(job.id);
+            return Err(error);
+        }
+        let tx: Transaction = get_json(
+            &self.client,
+            &format!("{}/v1/transactions/{id}", self.node_url),
+            max_job_response_bytes.saturating_mul(2),
+        )
+        .await?;
+        if let Err(error) = self.authenticate_job_transaction(job.id, &pending, &tx) {
             self.defer(job.id);
             return Err(error);
         }
@@ -371,19 +400,63 @@ impl Miner {
         Ok(())
     }
 
+    fn authenticate_job_transaction(
+        &self,
+        expected_id: Hash,
+        pending: &PendingJobInfo,
+        transaction: &Transaction,
+    ) -> Result<(), MinerError> {
+        let actual_id = transaction
+            .id()
+            .map_err(|error| MinerError::Job(format!("invalid job transaction: {error}")))?;
+        if actual_id != expected_id || pending.id != expected_id {
+            return Err(MinerError::Job(
+                "fetched job transaction ID does not match selected job ID".into(),
+            ));
+        }
+        transaction
+            .verify_signature()
+            .map_err(|error| MinerError::Job(format!("invalid job signature: {error}")))?;
+        let Transaction::PublishJob { payload, .. } = transaction else {
+            return Err(MinerError::Job(
+                "fetched transaction is not a job publication".into(),
+            ));
+        };
+        if payload.chain_id != self.chain_id || payload.genesis_hash != self.genesis_hash {
+            return Err(MinerError::Job(
+                "job transaction belongs to a different chain or genesis".into(),
+            ));
+        }
+        if payload.sender != pending.owner
+            || payload.bounty != pending.bounty
+            || payload.job != pending.job
+        {
+            return Err(MinerError::Job(
+                "fetched job payload does not match signed job transaction".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn private_input(&self, job_id: Hash) -> Result<Vec<u8>, MinerError> {
         let directory = expand_home(&self.config.private_input_dir)?;
         let path = directory.join(format!("{}.bin", hex::encode(job_id.0)));
-        match fs::read(&path) {
-            Ok(bytes) if bytes.len() <= self.config.max_private_input_bytes => Ok(bytes),
-            Ok(_) => Err(MinerError::Job(format!(
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(self.config.max_private_input_bytes as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > self.config.max_private_input_bytes {
+            return Err(MinerError::Job(format!(
                 "private input {} exceeds {} bytes",
                 path.display(),
                 self.config.max_private_input_bytes
-            ))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error.into()),
+            )));
         }
+        Ok(bytes)
     }
 
     fn defer(&mut self, job_id: Hash) {
@@ -394,6 +467,10 @@ impl Miner {
     }
 }
 
+const MAX_STATUS_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_JOBS_LIST_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_JOB_OVERHEAD_BYTES: usize = 128 * 1024;
+const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_WORKER_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
 
@@ -588,14 +665,37 @@ fn prove_and_verify(
     Ok(claim)
 }
 
-async fn get_json<T: DeserializeOwned>(client: &Client, url: &str) -> Result<T, MinerError> {
-    Ok(client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+async fn read_bounded_json<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, MinerError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(MinerError::Job(format!(
+            "upstream response exceeds {max_bytes} byte limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MinerError::Job(format!(
+                "upstream response exceeds {max_bytes} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn get_json<T: DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<T, MinerError> {
+    let response = client.get(url).send().await?.error_for_status()?;
+    read_bounded_json(response, max_bytes).await
 }
 
 async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -610,7 +710,8 @@ async fn post_json<B: Serialize, T: DeserializeOwned>(
     } else {
         request
     };
-    Ok(request.send().await?.error_for_status()?.json().await?)
+    let response = request.send().await?.error_for_status()?;
+    read_bounded_json(response, MAX_POST_RESPONSE_BYTES).await
 }
 
 fn expand_home(path: &str) -> Result<PathBuf, MinerError> {
@@ -716,5 +817,67 @@ mod tests {
         ));
         miner.defer(oversized.id);
         assert!(miner.failures.contains_key(&oversized.id));
+    }
+
+    #[test]
+    fn authenticates_job_transaction_and_caps_private_input_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = nexus_chain::HybridSigningKey::from_seeds([4; 32], [40; 32]);
+        let chain_id = Hash([1; 32]);
+        let genesis_hash = Hash([2; 32]);
+        let miner = Miner {
+            config: MinerConfig {
+                node_url: "http://127.0.0.1:8080".into(),
+                network_name: "test".into(),
+                wallet_path: "unused".into(),
+                private_input_dir: dir.path().to_string_lossy().into_owned(),
+                admin_token_env: "NEXUS_NODE_ADMIN_TOKEN".into(),
+                poll_interval_seconds: 15,
+                failed_job_retry_seconds: 300,
+                request_timeout_seconds: 60,
+                max_program_bytes: 1024,
+                max_public_input_bytes: 1024,
+                max_private_input_bytes: 4,
+                max_prove_seconds: 300,
+                max_prove_memory_bytes: 2 * 1024 * 1024 * 1024,
+                expected_genesis_hash: None,
+            },
+            client: Client::new(),
+            node_url: "http://127.0.0.1:8080".into(),
+            chain_id,
+            genesis_hash,
+            miner_address: nexus_chain::Address([3; 32]),
+            admin_token: "0123456789abcdef0123456789abcdef".into(),
+            failures: BTreeMap::new(),
+        };
+        let job = nexus_chain::Job {
+            program: b"legit-program".to_vec(),
+            public_input: b"in".to_vec(),
+            exit_code: 0,
+        };
+        let tx =
+            Transaction::signed_job(&owner, chain_id, genesis_hash, job.clone(), 10, 0, 0).unwrap();
+        let job_id = tx.id().unwrap();
+        let mut pending = PendingJobInfo {
+            id: job_id,
+            owner: nexus_chain::Address::from(&owner),
+            job,
+            bounty: 10,
+        };
+        assert!(miner
+            .authenticate_job_transaction(job_id, &pending, &tx)
+            .is_ok());
+
+        pending.job.program = b"malicious-replacement".to_vec();
+        assert!(miner
+            .authenticate_job_transaction(job_id, &pending, &tx)
+            .is_err());
+
+        let witness_path = dir.path().join(format!("{}.bin", hex::encode(job_id.0)));
+        fs::write(&witness_path, b"12345").unwrap();
+        assert!(matches!(
+            miner.private_input(job_id),
+            Err(MinerError::Job(_))
+        ));
     }
 }

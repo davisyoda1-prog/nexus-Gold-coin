@@ -839,5 +839,18 @@ mod tests {
                 crate::elf::ElfError::MemorySpanExceedsLimit { .. }
             )
         ));
+
+        let mut overflow_boundary = std::collections::BTreeMap::new();
+        overflow_boundary.insert(0x1000_u32, 1_u32);
+        overflow_boundary.insert(0xffff_fffc_u32, 2_u32);
+        let overflow_err = crate::memory::MemorySegmentImage::try_from_contiguous_btree_bounded(
+            &overflow_boundary,
+            4096,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            overflow_err,
+            crate::error::VMErrorKind::ElfError(crate::elf::ElfError::AddressExceedsMemorySize)
+        ));
     }
 }

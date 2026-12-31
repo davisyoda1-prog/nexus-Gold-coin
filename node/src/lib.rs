@@ -397,6 +397,7 @@ struct RateWindow {
 struct TransactionEntry {
     transaction: Transaction,
     bytes: usize,
+    program_hash: Option<Hash>,
 }
 
 #[derive(Default)]
@@ -410,6 +411,10 @@ impl TransactionPool {
         let bytes = postcard::to_stdvec(&transaction)
             .map_err(NodeError::from)?
             .len();
+        let program_hash = match &transaction {
+            Transaction::PublishJob { payload, .. } => Some(payload.job.program_hash()),
+            Transaction::Transfer { .. } => None,
+        };
         if let Some(existing) = self.entries.get(&id) {
             let new_total = self
                 .total_bytes
@@ -422,8 +427,14 @@ impl TransactionPool {
                 ));
             }
             self.total_bytes = new_total;
-            self.entries
-                .insert(id, TransactionEntry { transaction, bytes });
+            self.entries.insert(
+                id,
+                TransactionEntry {
+                    transaction,
+                    bytes,
+                    program_hash,
+                },
+            );
             return Ok(false);
         }
         if self.entries.len() >= MAX_MEMPOOL_ITEMS {
@@ -439,8 +450,14 @@ impl TransactionPool {
             ));
         }
         self.total_bytes = new_total;
-        self.entries
-            .insert(id, TransactionEntry { transaction, bytes });
+        self.entries.insert(
+            id,
+            TransactionEntry {
+                transaction,
+                bytes,
+                program_hash,
+            },
+        );
         Ok(true)
     }
 
@@ -748,6 +765,7 @@ impl Node {
             .route("/v1/status", get(status))
             .route("/v1/accounts/{address}", get(account))
             .route("/v1/accounts/{address}/pending", get(account_pending))
+            .route("/v1/transactions/{id}", get(transaction_by_id))
             .route("/v1/transactions/{id}/status", get(transaction_status))
             .route("/v1/explorer/blocks/{height}", get(block_summary))
             .route("/v1/jobs", get(pending_jobs))
@@ -980,10 +998,8 @@ impl Node {
         while let Some(item) = rx.recv().await {
             match item {
                 GossipItem::Block(block) => {
-                    let node = self.clone();
-                    tokio::spawn(async move {
-                        node.broadcast_block(&block).await;
-                    });
+                    // Await block gossip directly inside the single worker so the bounded channel applies backpressure.
+                    self.broadcast_block(&block).await;
                 }
                 GossipItem::Transaction(transaction) => {
                     // Process transaction gossip in admission order so same-sender nonces arrive in sequence.
@@ -1712,6 +1728,7 @@ pub struct AccountPendingResponse {
     pub address: String,
     pub confirmed_balance: u64,
     pub confirmed_next_nonce: u64,
+    pub finalized_next_nonce: u64,
     pub pending_nonces: Vec<u64>,
     pub next_available_nonce: u64,
     pub has_pending_transactions: bool,
@@ -1727,6 +1744,16 @@ async fn account_pending(
         let chain = query_node.lock_chain()?;
         let confirmed_balance = chain.balance(parsed);
         let confirmed_next_nonce = chain.next_nonce(parsed);
+        let finalized_height = chain.height().saturating_sub(chain.max_reorg_depth());
+        let unfinalized_tx_count = chain
+            .blocks()
+            .get(finalized_height as usize..)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|block| block.transactions.iter())
+            .filter(|tx| tx.sender() == parsed)
+            .count() as u64;
+        let finalized_next_nonce = confirmed_next_nonce.saturating_sub(unfinalized_tx_count);
         drop(chain);
         let transactions = query_node.lock_transactions()?;
         let mut pending_nonces: Vec<u64> = transactions
@@ -1746,6 +1773,7 @@ async fn account_pending(
             address: hex::encode(parsed.0),
             confirmed_balance,
             confirmed_next_nonce,
+            finalized_next_nonce,
             has_pending_transactions: !pending_nonces.is_empty(),
             pending_nonces,
             next_available_nonce,
@@ -1753,6 +1781,32 @@ async fn account_pending(
     })
     .await?;
     Ok(Json(response))
+}
+
+async fn transaction_by_id(
+    State(node): State<Node>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Transaction> {
+    let id = parse_hash(&id)?;
+    let query_node = node.clone();
+    let transaction = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
+        if let Some(height) = chain.confirmed_transaction_height(id) {
+            if let Some(block) = chain.block_at(height) {
+                for tx in &block.transactions {
+                    if tx.id()? == id {
+                        return Ok(Some(tx.clone()));
+                    }
+                }
+            }
+        }
+        drop(chain);
+        let transactions = query_node.lock_transactions()?;
+        Ok(transactions.get(&id).cloned())
+    })
+    .await?
+    .ok_or_else(|| ApiError::not_found("transaction not found"))?;
+    Ok(Json(transaction))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1969,11 +2023,11 @@ fn available_job_summaries(
         return Ok(Vec::new());
     }
     let chain = node.lock_chain()?;
-    let mut all_summaries = Vec::new();
-    let mut seen = BTreeSet::new();
-    for meta in chain.pending_job_summaries() {
-        seen.insert(meta.id);
-        all_summaries.push(JobSummary {
+    let chain_job_count = chain.pending_job_count();
+    let mut page = Vec::new();
+    let mut used_bytes = 2usize;
+    for meta in chain.pending_job_summaries_paginated(offset, limit) {
+        let summary = JobSummary {
             id: meta.id,
             owner: hex::encode(meta.owner.0),
             bounty: meta.bounty,
@@ -1981,30 +2035,40 @@ fn available_job_summaries(
             program_bytes: meta.program_bytes,
             public_input_bytes: meta.public_input_bytes,
             exit_code: meta.exit_code,
-        });
-    }
-    drop(chain);
-    let transactions = node.lock_transactions()?;
-    for (id, transaction) in &transactions.entries {
-        if seen.contains(id) {
-            continue;
+        };
+        let entry_bytes = serde_json::to_vec(&summary)?.len().saturating_add(1);
+        if used_bytes.saturating_add(entry_bytes) > MAX_JOBS_RESPONSE_BYTES {
+            return Ok(page);
         }
-        let Transaction::PublishJob { payload, .. } = &transaction.transaction else {
+        used_bytes += entry_bytes;
+        page.push(summary);
+    }
+
+    let remaining_limit = limit.saturating_sub(page.len());
+    if remaining_limit == 0 {
+        return Ok(page);
+    }
+    let mempool_offset = offset.saturating_sub(chain_job_count);
+    let transactions = node.lock_transactions()?;
+    for (id, entry) in transactions
+        .entries
+        .iter()
+        .filter(|(id, entry)| entry.program_hash.is_some() && !chain.contains_pending_job(**id))
+        .skip(mempool_offset)
+        .take(remaining_limit)
+    {
+        let Transaction::PublishJob { payload, .. } = &entry.transaction else {
             continue;
         };
-        all_summaries.push(JobSummary {
+        let summary = JobSummary {
             id: *id,
             owner: hex::encode(payload.sender.0),
             bounty: payload.bounty,
-            program_hash: payload.job.program_hash(),
+            program_hash: entry.program_hash.unwrap_or_default(),
             program_bytes: payload.job.program.len(),
             public_input_bytes: payload.job.public_input.len(),
             exit_code: payload.job.exit_code,
-        });
-    }
-    let mut page = Vec::new();
-    let mut used_bytes = 2usize;
-    for summary in all_summaries.into_iter().skip(offset).take(limit) {
+        };
         let entry_bytes = serde_json::to_vec(&summary)?.len().saturating_add(1);
         if used_bytes.saturating_add(entry_bytes) > MAX_JOBS_RESPONSE_BYTES {
             break;

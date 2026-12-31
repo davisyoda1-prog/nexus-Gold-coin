@@ -32,7 +32,7 @@ pub const COIN: Amount = 100_000_000;
 pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 pub const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
 pub const MAX_ELF_DECODED_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_ELF_INSTRUCTIONS: usize = 1_048_576;
+pub const MAX_ELF_INSTRUCTIONS: usize = 1usize << nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE;
 const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
 /// Smallest indivisible unit of the native coin.
@@ -289,7 +289,7 @@ impl Transaction {
         }
     }
 
-    fn verify_signature(&self) -> Result<(), ChainError> {
+    pub fn verify_signature(&self) -> Result<(), ChainError> {
         let (payload, signature) = match self {
             Self::Transfer { payload, signature } => {
                 (signing_bytes(TRANSFER_KIND_TAG, payload)?, signature)
@@ -533,6 +533,7 @@ impl Block {
 struct PendingJob {
     owner: Address,
     job: Job,
+    program_hash: Hash,
     bounty: Amount,
 }
 
@@ -683,19 +684,37 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     }
 
     pub fn pending_job_summaries(&self) -> Vec<PendingJobMetadata> {
+        self.pending_job_summaries_paginated(0, usize::MAX)
+    }
+
+    pub fn pending_job_summaries_paginated(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<PendingJobMetadata> {
         self.state
             .pending_jobs
             .iter()
+            .skip(offset)
+            .take(limit)
             .map(|(id, pending)| PendingJobMetadata {
                 id: *id,
                 owner: pending.owner,
                 bounty: pending.bounty,
-                program_hash: pending.job.program_hash(),
+                program_hash: pending.program_hash,
                 program_bytes: pending.job.program.len(),
                 public_input_bytes: pending.job.public_input.len(),
                 exit_code: pending.job.exit_code,
             })
             .collect()
+    }
+
+    pub fn pending_job_count(&self) -> usize {
+        self.state.pending_jobs.len()
+    }
+
+    pub fn contains_pending_job(&self, id: Hash) -> bool {
+        self.state.pending_jobs.contains_key(&id)
     }
 
     pub fn pending_jobs(&self) -> Vec<PendingJobInfo> {
@@ -1116,11 +1135,13 @@ fn apply_transaction<V: UsefulWorkVerifier>(
                     .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
             }
             let job_id = transaction.id()?;
+            let program_hash = payload.job.program_hash();
             Arc::make_mut(&mut state.pending_jobs).insert(
                 job_id,
                 Arc::new(PendingJob {
                     owner: payload.sender,
                     job: payload.job.clone(),
+                    program_hash,
                     bounty: payload.bounty,
                 }),
             );

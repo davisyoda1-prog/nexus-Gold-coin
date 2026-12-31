@@ -160,9 +160,14 @@ Core endpoints:
 Mining and dynamic peer registration use a bearer token loaded from the
 environment variable named by `admin_token_env`; the example uses
 `NEXUS_NODE_ADMIN_TOKEN`. The node stores only a SHA-256 digest of the token in
-memory. Public write routes have per-client rate limits, endpoint-specific body
-limits, request timeouts, and a global concurrency bound. Outbound peer requests
-also have connect and total timeouts.
+memory. The node also exposes `/v1/transactions/{id}` (full confirmed or pending
+transaction lookup for miner job verification) and enforces public RPC write
+rate limits, endpoint-specific body limits, request timeouts, and a global
+concurrency bound. Separate consensus-level job/proof limits are enforced during
+block validation, synchronization, and replay: untrusted ELF job programs are
+bounded to `16 MiB` raw bytes, `8 MiB` cumulative LOAD/NOTE memory and data-image
+spans, `262,144` instructions (`1 << 18`), and Stwo proof trace `log_size <= 18`.
+Outbound peer requests also have connect and total timeouts.
 
 New public job transactions are signature-checked before bounded ELF parsing.
 The parser limits the file to 16 MiB, each header table to 1,024 entries,

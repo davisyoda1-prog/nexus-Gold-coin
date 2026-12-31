@@ -52,12 +52,11 @@ impl MemorySegmentImage {
 
         let start = *image.first_key_value().unwrap().0;
         let last = *image.last_key_value().unwrap().0;
-        let end = last.next_word_boundary();
-        let span_bytes = if end <= start {
-            WORD_SIZE as u64
-        } else {
-            (end - start) as u64
-        };
+        let end_exclusive = u64::from(last) + WORD_SIZE as u64;
+        if end_exclusive > u64::from(u32::MAX) {
+            return Err(ElfError::AddressExceedsMemorySize.into());
+        }
+        let span_bytes = end_exclusive - u64::from(start);
         if span_bytes > max_bytes as u64 {
             return Err(ElfError::MemorySpanExceedsLimit {
                 max_bytes,
@@ -69,7 +68,8 @@ impl MemorySegmentImage {
         let num_words = span_bytes as usize / WORD_SIZE;
         let mut vec = Vec::with_capacity(num_words);
 
-        for address in (start..end).step_by(WORD_SIZE) {
+        for word_idx in 0..num_words {
+            let address = start + (word_idx * WORD_SIZE) as u32;
             vec.push(*image.get(&address).unwrap_or(&0));
         }
 

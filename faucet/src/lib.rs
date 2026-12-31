@@ -88,6 +88,7 @@ pub struct FaucetLedger {
     file: File,
     path: PathBuf,
     _lock_file: File,
+    broken: bool,
 }
 
 impl FaucetLedger {
@@ -229,6 +230,7 @@ impl FaucetLedger {
             file,
             path,
             _lock_file: lock_file,
+            broken: false,
         };
         if file_size >= COMPACT_LEDGER_BYTES {
             let now = SystemTime::now()
@@ -303,6 +305,11 @@ impl FaucetLedger {
     }
 
     pub fn append(&mut self, record: ClaimRecord) -> Result<(), LedgerError> {
+        if self.broken {
+            return Err(LedgerError::Corrupt(
+                "faucet ledger requires restart after an incomplete rollback",
+            ));
+        }
         let entry = LedgerEntry::Claim(Box::new(record.clone()));
         self.append_entry(&entry)?;
         self.records.push(record);
@@ -318,6 +325,11 @@ impl FaucetLedger {
     }
 
     pub fn mark_delivered(&mut self, transaction_id: Hash) -> Result<(), LedgerError> {
+        if self.broken {
+            return Err(LedgerError::Corrupt(
+                "faucet ledger requires restart after an incomplete rollback",
+            ));
+        }
         self.append_entry(&LedgerEntry::Delivered {
             delivered_transaction_id: transaction_id,
         })?;
@@ -339,6 +351,11 @@ impl FaucetLedger {
         new_transaction_id: Hash,
         new_transaction: Transaction,
     ) -> Result<(), LedgerError> {
+        if self.broken {
+            return Err(LedgerError::Corrupt(
+                "faucet ledger requires restart after an incomplete rollback",
+            ));
+        }
         self.append_entry(&LedgerEntry::Replaced {
             old_transaction_id,
             new_transaction_id,
@@ -365,6 +382,11 @@ impl FaucetLedger {
     }
 
     pub fn compact(&mut self, now: u64) -> Result<(), LedgerError> {
+        if self.broken {
+            return Err(LedgerError::Corrupt(
+                "faucet ledger requires restart after an incomplete rollback",
+            ));
+        }
         let retention = SECONDS_PER_DAY
             .max(self.policy.address_cooldown_seconds)
             .max(self.policy.client_cooldown_seconds);
@@ -403,6 +425,11 @@ impl FaucetLedger {
     }
 
     fn append_entry(&mut self, entry: &LedgerEntry) -> Result<(), LedgerError> {
+        if self.broken {
+            return Err(LedgerError::Corrupt(
+                "faucet ledger requires restart after an incomplete rollback",
+            ));
+        }
         let mut bytes = serde_json::to_vec(entry)?;
         bytes.push(b'\n');
         let original_len = self.file.seek(SeekFrom::End(0))?;
@@ -411,9 +438,12 @@ impl FaucetLedger {
             .write_all(&bytes)
             .and_then(|()| self.file.sync_data())
         {
-            let _ = self.file.set_len(original_len);
-            let _ = self.file.sync_data();
-            let _ = self.file.seek(SeekFrom::End(0));
+            if self.file.set_len(original_len).is_err()
+                || self.file.sync_data().is_err()
+                || self.file.seek(SeekFrom::End(0)).is_err()
+            {
+                self.broken = true;
+            }
             return Err(error.into());
         }
         Ok(())
@@ -511,6 +541,8 @@ pub enum LedgerError {
     Policy(#[from] PolicyError),
     #[error("faucet ledger is too large: {0} bytes")]
     TooLarge(u64),
+    #[error("{0}")]
+    Corrupt(&'static str),
     #[error("invalid faucet ledger record at line {line}: {error}")]
     InvalidRecord {
         line: usize,

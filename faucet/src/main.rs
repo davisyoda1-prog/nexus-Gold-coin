@@ -128,6 +128,7 @@ struct NodeStatus {
 struct AccountPendingResponse {
     confirmed_balance: u64,
     confirmed_next_nonce: u64,
+    finalized_next_nonce: u64,
     has_pending_transactions: bool,
 }
 
@@ -478,7 +479,12 @@ async fn reconcile_pending_payouts(
                         "previous faucet payout is still pending node delivery",
                     ));
                 }
-                // Original nonce was spent by another transaction; re-sign at current confirmed nonce.
+                if transaction.nonce() >= account.finalized_next_nonce {
+                    return Err(ApiError::unavailable(
+                        "previous faucet payout nonce conflict awaits local finality before replacement",
+                    ));
+                }
+                // Nonce was finalized on another transaction; re-sign at current confirmed nonce.
                 let replacement = Transaction::signed_transfer(
                     &runtime.signing_key,
                     chain_id,

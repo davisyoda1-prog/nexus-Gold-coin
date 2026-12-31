@@ -165,7 +165,7 @@ async function refreshTelemetry() {
     setStatus("online", `Connected · Height ${status.height.toLocaleString()}`);
     setText("blocks-updated", `Updated ${now}`);
   } catch (error) {
-    if (connGen !== connectionGeneration) return;
+    if (isStale()) return;
     setStatus("error", error.name === "AbortError" ? "Request timed out" : `Unavailable: ${error.message}`);
     setText("blocks-updated", "Connection failed");
   }

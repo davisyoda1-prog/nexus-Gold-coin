@@ -219,9 +219,9 @@ pub mod nvm {
             .ok_or(ViewError::InvalidMemoryLayout(
                 "inverted public output range",
             ))? as usize;
-        if expected_public_output.len() > layout_output_span {
+        if expected_public_output.len() != layout_output_span {
             return Err(ViewError::InvalidMemoryLayout(
-                "public output exceeds layout span",
+                "public output does not match layout span",
             ));
         }
         let layout_ad_span =
@@ -344,6 +344,21 @@ mod tests {
                 &elf,
                 b"ad"
             ),
+            Err(nvm::ViewError::InvalidMemoryLayout(_))
+        ));
+
+        let output_layout = nvm::internals::LinearMemoryLayout::try_new(
+            None,
+            0x1000,
+            0x1000,
+            0,
+            4,
+            program_size,
+            16,
+        )
+        .unwrap();
+        assert!(matches!(
+            nvm::try_view_from_expected(&output_layout, &[], 0, &[], &elf, b"ad"),
             Err(nvm::ViewError::InvalidMemoryLayout(_))
         ));
     }
