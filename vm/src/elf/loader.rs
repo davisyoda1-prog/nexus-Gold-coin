@@ -429,10 +429,15 @@ mod tests {
         let fixture = crate::read_testing_binary_from_path!("/test/fib_10.elf");
         let trusted = ElfFile::from_bytes(&fixture).unwrap();
         let bounded = ElfFile::from_bytes_untrusted(&fixture).unwrap();
-        let bounded_path =
-            ElfFile::from_path_untrusted(concat!(env!("CARGO_MANIFEST_DIR"), "/test/fib_10.elf"))
-                .unwrap();
-        assert_eq!(bounded_path.instructions, bounded.instructions);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bounded_path = ElfFile::from_path_untrusted(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/test/fib_10.elf"
+            ))
+            .unwrap();
+            assert_eq!(bounded_path.instructions, bounded.instructions);
+        }
         assert_eq!(bounded.instructions, trusted.instructions);
         assert_eq!(
             bounded.rom_image.as_byte_slice(),
