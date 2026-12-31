@@ -1275,9 +1275,7 @@ impl Emulator for LinearEmulator {
             memory_layout: Some(self.memory_layout),
             debug_logs,
             program_memory: ProgramInfo {
-                // todo: this likely isn't robust, we need to rely on elf.entry,
-                //       but it seems to be working with the current runtime
-                initial_pc: self.memory_layout.program_start(),
+                initial_pc: self.executor.entrypoint,
                 program: self
                     .memory
                     .segment_words(

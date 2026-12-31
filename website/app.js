@@ -6,6 +6,7 @@ let activeEndpoint = null;
 let refreshTimer = null;
 let connectionGeneration = 0;
 let refreshGeneration = 0;
+let accountLookupGeneration = 0;
 
 function setStatus(state, text) {
   const pill = document.getElementById("connection-status");
@@ -307,14 +308,18 @@ document.getElementById("account-form").addEventListener("submit", async (event)
   event.preventDefault();
   const output = document.getElementById("account-output");
   const connGen = connectionGeneration;
+  const lookupGen = ++accountLookupGeneration;
   const endpoint = activeEndpoint;
-  const isStale = () => connGen !== connectionGeneration || activeEndpoint !== endpoint;
+  const isStale = () =>
+    connGen !== connectionGeneration ||
+    lookupGen !== accountLookupGeneration ||
+    activeEndpoint !== endpoint;
   output.textContent = "Querying…";
   try {
     const address = validateAddress(document.getElementById("account-address").value);
     const account = await fetchJsonFrom(endpoint, `/api/accounts/${encodeURIComponent(address)}`);
     if (isStale()) return;
-    output.textContent = `${formatNxg(account.balance)} · next nonce ${account.next_nonce}`;
+    output.textContent = `${shortHex(address)}: ${formatNxg(account.balance)} · next nonce ${account.next_nonce}`;
   } catch (error) {
     if (isStale()) return;
     output.textContent = error.message;
@@ -327,18 +332,21 @@ document.getElementById("claim-form").addEventListener("submit", async (event) =
   const connGen = connectionGeneration;
   const endpoint = activeEndpoint;
   const isStale = () => connGen !== connectionGeneration || activeEndpoint !== endpoint;
-  output.textContent = "Submitting claim…";
+  const rawAddress = document.getElementById("claim-address").value.trim();
+  let label = rawAddress ? shortHex(rawAddress) : "recipient";
+  output.textContent = `Submitting claim for ${label}…`;
   try {
-    const address = validateAddress(document.getElementById("claim-address").value);
+    const address = validateAddress(rawAddress);
+    label = shortHex(address);
     const claim = await fetchJsonFrom(endpoint, "/api/faucet/claim", {
       method: "POST",
       body: JSON.stringify({ address }),
     });
     if (isStale()) return;
-    output.textContent = `${formatNxg(claim.amount)} submitted · tx ${shortHex(claim.transaction_id)}`;
+    output.textContent = `${label}: ${formatNxg(claim.amount)} submitted · tx ${shortHex(claim.transaction_id)}`;
   } catch (error) {
     if (isStale()) return;
-    output.textContent = error.message;
+    output.textContent = `${label}: ${error.message}`;
   }
 });
 

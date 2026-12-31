@@ -446,6 +446,27 @@ fn validate_job_ram_budget(
     job: &Job,
 ) -> Result<(), NexusProofError> {
     const WORD_BYTES: usize = 4;
+    let program_bytes = elf.instructions.len().checked_mul(WORD_BYTES).ok_or(
+        NexusProofError::RamTraceBudgetExceeded {
+            required_rows: usize::MAX,
+            max_rows: 1usize << nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE,
+        },
+    )?;
+    let entry_offset = elf
+        .entry
+        .checked_sub(elf.base)
+        .ok_or(NexusProofError::MemoryLayout(
+            nexus_core::nvm::ViewError::InvalidMemoryLayout("ELF entry precedes base"),
+        ))?;
+    if !(entry_offset as usize).is_multiple_of(WORD_BYTES)
+        || (entry_offset as usize) >= program_bytes
+    {
+        return Err(NexusProofError::MemoryLayout(
+            nexus_core::nvm::ViewError::InvalidMemoryLayout(
+                "ELF entry outside executable instructions",
+            ),
+        ));
+    }
     let max_rows = 1usize << nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE;
     if u32::try_from(job.public_input.len()).is_err() {
         return Err(NexusProofError::RamTraceBudgetExceeded {
@@ -1945,7 +1966,7 @@ mod tests {
             proof: encoded,
         };
 
-        // Tampering with miner, parent, output, or exit code must fail verification.
+        // Tampering with miner, parent, output, exit code, or ELF entry point must fail verification.
         let mut wrong_miner = context;
         wrong_miner.miner = Address::from(&owner);
         assert!(NexusProofVerifier
@@ -1968,6 +1989,14 @@ mod tests {
         wrong_exit.exit_code = 1;
         assert!(NexusProofVerifier
             .verify(&wrong_exit, &claim, context)
+            .is_err());
+
+        // Tampering with the ELF entry point (e_entry at offset 24 in ELF32 header) must fail verification.
+        let mut tampered_entry_job = real_job.clone();
+        let entry_le = u32::from_le_bytes(tampered_entry_job.program[24..28].try_into().unwrap());
+        tampered_entry_job.program[24..28].copy_from_slice(&(entry_le + 4).to_le_bytes());
+        assert!(NexusProofVerifier
+            .verify(&tampered_entry_job, &claim, context)
             .is_err());
 
         // Far-future timestamps beyond MAX_FUTURE_BLOCK_SECONDS must be rejected at consensus.

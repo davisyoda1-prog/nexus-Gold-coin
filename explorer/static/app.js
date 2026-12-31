@@ -93,15 +93,20 @@ async function loadJobs() {
   }
 }
 
+let accountLookupGeneration = 0;
+
 document.getElementById("account-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const output = document.getElementById("account-result");
+  const lookupGen = ++accountLookupGeneration;
   output.textContent = "Checking…";
   try {
     const address = document.getElementById("account-address").value.trim();
     const account = await api(`/api/accounts/${encodeURIComponent(address)}`);
-    output.textContent = `${formatNxg(account.balance)} · next nonce ${account.next_nonce}`;
+    if (lookupGen !== accountLookupGeneration) return;
+    output.textContent = `${shortHex(address)}: ${formatNxg(account.balance)} · next nonce ${account.next_nonce}`;
   } catch (error) {
+    if (lookupGen !== accountLookupGeneration) return;
     output.textContent = error.message;
   }
 });
@@ -109,16 +114,17 @@ document.getElementById("account-form").addEventListener("submit", async (event)
 document.getElementById("claim-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const output = document.getElementById("claim-result");
-  output.textContent = "Submitting…";
+  const address = document.getElementById("claim-address").value.trim();
+  const label = address ? shortHex(address) : "recipient";
+  output.textContent = `Submitting for ${label}…`;
   try {
-    const address = document.getElementById("claim-address").value.trim();
     const claim = await api("/api/faucet/claim", {
       method: "POST",
       body: JSON.stringify({ address }),
     });
-    output.textContent = `${formatNxg(claim.amount)} submitted · ${shortHex(claim.transaction_id)}`;
+    output.textContent = `${label}: ${formatNxg(claim.amount)} submitted · ${shortHex(claim.transaction_id)}`;
   } catch (error) {
-    output.textContent = error.message;
+    output.textContent = `${label}: ${error.message}`;
   }
 });
 

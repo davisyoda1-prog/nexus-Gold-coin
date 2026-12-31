@@ -173,6 +173,25 @@ pub mod nvm {
                 "program segment is smaller than ELF instructions",
             ));
         }
+        let entry_offset = expected_elf
+            .entry
+            .checked_sub(expected_elf.base)
+            .ok_or(ViewError::InvalidMemoryLayout("ELF entry precedes base"))?;
+        if !(entry_offset as usize).is_multiple_of(nexus_vm::WORD_SIZE)
+            || (entry_offset as usize) >= program_bytes
+        {
+            return Err(ViewError::InvalidMemoryLayout(
+                "ELF entry outside executable instructions",
+            ));
+        }
+        let relocated_entry = program_start
+            .checked_add(entry_offset)
+            .ok_or(ViewError::Overflow)?;
+        if relocated_entry >= layout.program_end() {
+            return Err(ViewError::InvalidMemoryLayout(
+                "relocated ELF entry exceeds program segment",
+            ));
+        }
         if layout.public_input_start() != layout.program_end()
             || layout.public_input_end() != layout.exit_code()
             || layout.exit_code().checked_add(word) != Some(layout.public_output_start())

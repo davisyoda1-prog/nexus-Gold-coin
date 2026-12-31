@@ -21,12 +21,12 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Status endpoints are bound to the local host:
+Status endpoints are bound to the local host (leaving port `8081` free for `nexus-explorer`):
 
 ```shell
 curl http://127.0.0.1:8080/v1/status
-curl http://127.0.0.1:8081/v1/status
 curl http://127.0.0.1:8082/v1/status
+curl http://127.0.0.1:8083/v1/status
 curl http://127.0.0.1:8080/metrics
 ```
 

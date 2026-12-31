@@ -565,14 +565,17 @@ impl<C: MachineChip + Sync> Machine<C> {
         output_memory: &[PublicOutputEntry],
         max_log_size: Option<u32>,
     ) -> Result<(), VerificationError> {
-        let cap = max_log_size.unwrap_or(usize::BITS - 1);
+        let cap = max_log_size.unwrap_or(usize::BITS - 1).min(usize::BITS - 1);
         let main_log_size = all_log_sizes[0];
         if !(PreprocessedTraces::MIN_LOG_SIZE..=cap).contains(&main_log_size) {
             return Err(VerificationError::InvalidStructure(format!(
                 "invalid main trace log_size {main_log_size}"
             )));
         }
-        if program_info.program.len() > (1usize << main_log_size) {
+        let max_main_rows = 1usize
+            .checked_shl(main_log_size)
+            .ok_or_else(|| VerificationError::InvalidStructure("main log_size overflow".into()))?;
+        if program_info.program.len() > max_main_rows {
             return Err(VerificationError::InvalidStructure(
                 "program is longer than trace size".to_string(),
             ));
@@ -612,7 +615,9 @@ impl<C: MachineChip + Sync> Machine<C> {
                 ExtensionComponent::Multiplicity32(_) => log_size == 5,
                 ExtensionComponent::Multiplicity128(_) => log_size == 7,
                 ExtensionComponent::Multiplicity256(_) => log_size == 8,
-                ExtensionComponent::RamInitFinal(_) => (1usize << log_size) >= ram_entries,
+                ExtensionComponent::RamInitFinal(_) => 1usize
+                    .checked_shl(log_size)
+                    .is_some_and(|rows| rows >= ram_entries),
                 ExtensionComponent::XorTable(_) | ExtensionComponent::BitNotAndTable(_) => {
                     log_size == 12
                 }
@@ -678,6 +683,21 @@ mod tests {
                 view.get_exit_code(),
                 view.get_public_output(),
                 DEFAULT_MAX_VERIFIER_LOG_SIZE,
+            ),
+            Err(VerificationError::InvalidStructure(_))
+        ));
+
+        let mut shift_overflow = proof.clone();
+        shift_overflow.log_size[0] = usize::BITS;
+        assert!(matches!(
+            Machine::<BaseComponent>::verify_bounded(
+                shift_overflow,
+                view.get_program_memory(),
+                &[],
+                &[],
+                view.get_exit_code(),
+                view.get_public_output(),
+                u32::MAX,
             ),
             Err(VerificationError::InvalidStructure(_))
         ));
