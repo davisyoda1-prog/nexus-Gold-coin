@@ -181,6 +181,12 @@ public work) at four slots (with lower limits for small
 `rpc_max_concurrent_requests`). Saturated admissions return HTTP 429, and slots
 remain occupied until blocking work ends, even after a timeout.
 
+The node also supports periodic finalized state snapshots
+(`state.snapshot.postcard` in `data_dir`, checkpointed every 32 finalized blocks
+and on graceful shutdown) so restarts verify finalized headers and replay only
+unfinalized blocks with full proof verification; pass `--replay-from-genesis` to
+`nexus-node` to re-verify every historical block from genesis.
+
 A provider-neutral, non-root three-node deployment with persistent volumes,
 health checks, resource limits, metrics, and backup instructions is available
 in [deploy/docker-compose](deploy/docker-compose/README.md).
@@ -305,6 +311,7 @@ That said, the Nexus zkVM is also designed to be extensible. Source-available co
 ### Learn More
 
 - **Consensus & Fork-Choice Spec:** [docs/consensus.md](./docs/consensus.md)
+- **v3 Scaling & Cryptography Roadmap (RFCs):** [docs/v3-roadmap.md](./docs/v3-roadmap.md)
 - **Security Policy:** [SECURITY.md](./SECURITY.md)
 - **Licensing & Attribution:** [LICENSE-NEXUS-GOLD](./LICENSE-NEXUS-GOLD) (original Nexus Gold additions), [LICENSE](./LICENSE) (upstream zkVM 3.0), [NOTICE](./NOTICE)
 - **Three-Node Docker Deployment:** [deploy/docker-compose/README.md](./deploy/docker-compose/README.md)

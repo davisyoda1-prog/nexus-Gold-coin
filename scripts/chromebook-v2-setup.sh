@@ -156,9 +156,12 @@ if [[ ! -f "$TOKEN_FILE" ]]; then
 fi
 chmod 0600 "$TOKEN_FILE"
 
-echo "Verifying encrypted v2 wallet addresses (prompts for wallet passwords)..."
+echo "Verifying encrypted v2 wallet addresses (prompts for each wallet password)..."
+echo "1/3: Unlock Owner wallet ($OWNER_WALLET)"
 OWNER_ADDRESS="$("$BIN_DIR/nexus-wallet" --wallet "$OWNER_WALLET" address)"
+echo "2/3: Unlock Faucet wallet ($FAUCET_WALLET)"
 FAUCET_ADDRESS="$("$BIN_DIR/nexus-wallet" --wallet "$FAUCET_WALLET" address)"
+echo "3/3: Unlock Miner wallet ($MINER_WALLET)"
 MINER_ADDRESS="$("$BIN_DIR/nexus-wallet" --wallet "$MINER_WALLET" address)"
 
 # Note: this creates a standalone local v2 genesis from your own owner/faucet

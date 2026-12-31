@@ -25,6 +25,8 @@ const TRANSACTION_DOMAIN: &[u8] = b"nexus-l1:transaction:v2";
 const TRANSFER_KIND_TAG: &[u8] = b"transfer\0";
 const PUBLISH_JOB_KIND_TAG: &[u8] = b"publish-job\0";
 const WORK_DOMAIN: &[u8] = b"nexus-l1:useful-work:v2";
+const SNAPSHOT_DOMAIN: &[u8] = b"nexus-l1:snapshot:v1";
+const SNAPSHOT_VERSION: u8 = 1;
 
 pub const COIN_SYMBOL: &str = "NXG";
 pub const COIN_DECIMALS: u8 = 8;
@@ -529,12 +531,84 @@ impl Block {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct PendingJob {
     owner: Address,
     job: Job,
     program_hash: Hash,
     bounty: Amount,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct SnapshotPayload {
+    version: u8,
+    chain_id: Hash,
+    genesis_hash: Hash,
+    height: Height,
+    tip_hash: Hash,
+    balances: BTreeMap<Address, Amount>,
+    nonces: BTreeMap<Address, Nonce>,
+    pending_jobs: BTreeMap<Hash, PendingJob>,
+    completed_jobs: BTreeSet<Hash>,
+    confirmed_transactions: BTreeMap<Hash, Height>,
+    total_supply: Amount,
+}
+
+/// Authenticated checkpoint of canonical chain state at a finalized height.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChainSnapshot {
+    version: u8,
+    chain_id: Hash,
+    genesis_hash: Hash,
+    height: Height,
+    tip_hash: Hash,
+    balances: BTreeMap<Address, Amount>,
+    nonces: BTreeMap<Address, Nonce>,
+    pending_jobs: BTreeMap<Hash, PendingJob>,
+    completed_jobs: BTreeSet<Hash>,
+    confirmed_transactions: BTreeMap<Hash, Height>,
+    total_supply: Amount,
+    digest: Hash,
+}
+
+impl ChainSnapshot {
+    pub fn height(&self) -> Height {
+        self.height
+    }
+
+    pub fn tip_hash(&self) -> Hash {
+        self.tip_hash
+    }
+
+    fn expected_digest(&self) -> Result<Hash, ChainError> {
+        let payload = SnapshotPayload {
+            version: self.version,
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
+            height: self.height,
+            tip_hash: self.tip_hash,
+            balances: self.balances.clone(),
+            nonces: self.nonces.clone(),
+            pending_jobs: self.pending_jobs.clone(),
+            completed_jobs: self.completed_jobs.clone(),
+            confirmed_transactions: self.confirmed_transactions.clone(),
+            total_supply: self.total_supply,
+        };
+        let mut bytes = Vec::with_capacity(SNAPSHOT_DOMAIN.len());
+        bytes.extend_from_slice(SNAPSHOT_DOMAIN);
+        bytes.extend(postcard::to_stdvec(&payload)?);
+        Ok(hash_bytes(&bytes))
+    }
+
+    pub fn verify_integrity(&self) -> Result<(), ChainError> {
+        if self.version != SNAPSHOT_VERSION {
+            return Err(ChainError::InvalidSnapshot("unsupported snapshot version"));
+        }
+        if self.digest != self.expected_digest()? {
+            return Err(ChainError::InvalidSnapshot("snapshot digest mismatch"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -766,6 +840,105 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             prefix.apply_trusted_block(Arc::clone(block))?;
         }
         Ok(prefix)
+    }
+
+    pub fn export_snapshot(&self) -> Result<ChainSnapshot, ChainError> {
+        let pending_jobs = self
+            .state
+            .pending_jobs
+            .iter()
+            .map(|(id, job)| (*id, (**job).clone()))
+            .collect();
+        let mut snapshot = ChainSnapshot {
+            version: SNAPSHOT_VERSION,
+            chain_id: self.genesis.config.chain_id,
+            genesis_hash: self.genesis_hash,
+            height: self.height(),
+            tip_hash: self.tip_hash,
+            balances: (*self.state.balances).clone(),
+            nonces: (*self.state.nonces).clone(),
+            pending_jobs,
+            completed_jobs: (*self.state.completed_jobs).clone(),
+            confirmed_transactions: (*self.state.confirmed_transactions).clone(),
+            total_supply: self.state.total_supply,
+            digest: Hash::default(),
+        };
+        snapshot.digest = snapshot.expected_digest()?;
+        Ok(snapshot)
+    }
+
+    pub fn from_snapshot_and_blocks(
+        genesis: Genesis,
+        verifier: V,
+        snapshot: ChainSnapshot,
+        prefix_blocks: Vec<Block>,
+    ) -> Result<Self, ChainError> {
+        snapshot.verify_integrity()?;
+        let mut chain = Self::new(genesis, verifier)?;
+        if snapshot.chain_id != chain.chain_id() || snapshot.genesis_hash != chain.genesis_hash() {
+            return Err(ChainError::InvalidSnapshot(
+                "snapshot belongs to a different chain or genesis",
+            ));
+        }
+        if snapshot.total_supply > chain.genesis.config.max_supply {
+            return Err(ChainError::SupplyCapExceeded);
+        }
+        if prefix_blocks.len() as Height != snapshot.height {
+            return Err(ChainError::InvalidSnapshot(
+                "block count does not match snapshot height",
+            ));
+        }
+        let mut expected_parent = chain.genesis_hash;
+        for (index, block) in prefix_blocks.iter().enumerate() {
+            let expected_height = index as Height + 1;
+            if block.height != expected_height {
+                return Err(ChainError::InvalidHeight {
+                    expected: expected_height,
+                    actual: block.height,
+                });
+            }
+            if block.parent != expected_parent {
+                return Err(ChainError::InvalidParent);
+            }
+            if block.transactions_root != hash_serialized(&block.transactions)?
+                || block.work_root != hash_serialized(&block.work)?
+            {
+                return Err(ChainError::InvalidCommitment);
+            }
+            if block.timestamp == u64::MAX {
+                return Err(ChainError::InvalidTimestamp);
+            }
+            if let Some(prev) = index
+                .checked_sub(1)
+                .and_then(|prev_idx| prefix_blocks.get(prev_idx))
+            {
+                if block.timestamp <= prev.timestamp {
+                    return Err(ChainError::InvalidTimestamp);
+                }
+            }
+            expected_parent = block.hash()?;
+        }
+        if expected_parent != snapshot.tip_hash {
+            return Err(ChainError::InvalidSnapshot(
+                "snapshot tip hash does not match block history",
+            ));
+        }
+        let pending_jobs = snapshot
+            .pending_jobs
+            .into_iter()
+            .map(|(id, job)| (id, Arc::new(job)))
+            .collect();
+        chain.blocks = prefix_blocks.into_iter().map(Arc::new).collect();
+        chain.tip_hash = snapshot.tip_hash;
+        chain.state = State {
+            balances: Arc::new(snapshot.balances),
+            nonces: Arc::new(snapshot.nonces),
+            pending_jobs: Arc::new(pending_jobs),
+            completed_jobs: Arc::new(snapshot.completed_jobs),
+            confirmed_transactions: Arc::new(snapshot.confirmed_transactions),
+            total_supply: snapshot.total_supply,
+        };
+        Ok(chain)
     }
 
     pub fn validate_transaction(&self, transaction: &Transaction) -> Result<(), ChainError> {
@@ -1242,6 +1415,8 @@ pub enum ChainError {
     JobUnavailable(Hash),
     #[error("useful-work proof is invalid: {0}")]
     InvalidUsefulWork(String),
+    #[error("chain snapshot is invalid: {0}")]
+    InvalidSnapshot(&'static str),
 }
 
 #[cfg(test)]

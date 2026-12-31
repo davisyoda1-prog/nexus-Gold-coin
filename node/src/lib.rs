@@ -24,8 +24,8 @@ use axum::{
     Json, Router,
 };
 use nexus_chain::{
-    Address, Block, Chain, ChainConfig, ChainError, Genesis, Hash, Job, NexusProofVerifier,
-    PendingJobInfo, Transaction, UsefulWorkVerifier, WorkClaim,
+    Address, Block, Chain, ChainConfig, ChainError, ChainSnapshot, Genesis, Hash, Job,
+    NexusProofVerifier, PendingJobInfo, Transaction, UsefulWorkVerifier, WorkClaim,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,6 +42,9 @@ use tracing::{info, warn};
 
 const BLOCK_LOG_FILE: &str = "blocks.postcard";
 const BLOCK_LOCK_FILE: &str = "blocks.lock";
+const STATE_SNAPSHOT_FILE: &str = "state.snapshot.postcard";
+const SNAPSHOT_INTERVAL_BLOCKS: u64 = 32;
+const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BLOCK_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSACTION_BYTES: usize = 4 * 1024 * 1024;
@@ -169,6 +172,8 @@ fn parse_address(value: &str) -> Result<Address, NodeError> {
 struct BlockStore {
     file: File,
     path: PathBuf,
+    snapshot_path: PathBuf,
+    last_snapshot_height: u64,
     _lock_file: File,
     broken: bool,
 }
@@ -189,6 +194,7 @@ impl BlockStore {
         }
         let lock_file = acquire_directory_lock(data_dir)?;
         let path = data_dir.join(BLOCK_LOG_FILE);
+        let snapshot_path = data_dir.join(STATE_SNAPSHOT_FILE);
         let existed = path.exists();
         let file = OpenOptions::new()
             .create(true)
@@ -210,13 +216,16 @@ impl BlockStore {
         Ok(Self {
             file,
             path,
+            snapshot_path,
+            last_snapshot_height: 0,
             _lock_file: lock_file,
             broken: false,
         })
     }
 
-    fn replay<V: UsefulWorkVerifier>(&mut self, chain: &mut Chain<V>) -> Result<(), NodeError> {
+    fn read_all_blocks(&mut self) -> Result<Vec<Block>, NodeError> {
         self.file.seek(SeekFrom::Start(0))?;
+        let mut blocks = Vec::new();
         loop {
             let record_start = self.file.stream_position()?;
             let mut length = [0_u8; 4];
@@ -252,9 +261,102 @@ impl BlockStore {
             }
             let block: Block = postcard::from_bytes(&bytes)
                 .map_err(|error| NodeError::CorruptBlockLog(error.to_string()))?;
+            blocks.push(block);
+        }
+        Ok(blocks)
+    }
+
+    fn load_snapshot(&self) -> Option<ChainSnapshot> {
+        let file = File::open(&self.snapshot_path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SNAPSHOT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return None;
+        }
+        postcard::from_bytes(&bytes).ok()
+    }
+
+    fn save_snapshot(&mut self, snapshot: &ChainSnapshot) -> Result<(), NodeError> {
+        if self.broken {
+            return Err(NodeError::CorruptBlockLog(
+                "block store requires restart after an incomplete rollback".into(),
+            ));
+        }
+        let bytes = postcard::to_stdvec(snapshot)?;
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(NodeError::BlockTooLarge(bytes.len()));
+        }
+        let temporary_path = self.snapshot_path.with_extension("postcard.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temporary = options.open(&temporary_path)?;
+        temporary.write_all(&bytes)?;
+        temporary.sync_all()?;
+        drop(temporary);
+        fs::rename(&temporary_path, &self.snapshot_path)?;
+        if let Some(parent) = self.snapshot_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        self.last_snapshot_height = snapshot.height();
+        Ok(())
+    }
+
+    fn replay<V: UsefulWorkVerifier + Clone>(
+        &mut self,
+        genesis: Genesis,
+        verifier: V,
+        replay_from_genesis: bool,
+    ) -> Result<Chain<V>, NodeError> {
+        let blocks = self.read_all_blocks()?;
+        if !replay_from_genesis {
+            if let Some(snapshot) = self.load_snapshot() {
+                let finalized_height =
+                    (blocks.len() as u64).saturating_sub(genesis.config.max_reorg_depth);
+                let snap_height = snapshot.height() as usize;
+                if snapshot.height() > 0
+                    && snapshot.height() <= finalized_height
+                    && snap_height <= blocks.len()
+                {
+                    let prefix = blocks[..snap_height].to_vec();
+                    match Chain::from_snapshot_and_blocks(
+                        genesis.clone(),
+                        verifier.clone(),
+                        snapshot,
+                        prefix,
+                    ) {
+                        Ok(mut chain) => {
+                            for block in blocks.iter().skip(snap_height).cloned() {
+                                chain.replay_block(block)?;
+                            }
+                            self.last_snapshot_height = snap_height as u64;
+                            info!(
+                                snapshot_height = snap_height,
+                                tip_height = chain.height(),
+                                "restored chain from verified finalized state snapshot"
+                            );
+                            return Ok(chain);
+                        }
+                        Err(error) => {
+                            warn!(%error, "ignoring invalid state snapshot; replaying from genesis");
+                        }
+                    }
+                }
+            }
+        }
+        let mut chain = Chain::new(genesis, verifier)?;
+        for block in blocks {
             chain.replay_block(block)?;
         }
-        Ok(())
+        Ok(chain)
     }
 
     fn append_blocks(&mut self, blocks: &[Block]) -> Result<(), NodeError> {
@@ -327,6 +429,10 @@ impl BlockStore {
             }
         }
         self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        if (blocks.len() as u64) < self.last_snapshot_height {
+            let _ = fs::remove_file(&self.snapshot_path);
+            self.last_snapshot_height = 0;
+        }
         self.broken = false;
         Ok(())
     }
@@ -669,6 +775,13 @@ pub struct Node {
 
 impl Node {
     pub fn open(config: &NodeConfig) -> Result<Self, NodeError> {
+        Self::open_with_options(config, false)
+    }
+
+    pub fn open_with_options(
+        config: &NodeConfig,
+        replay_from_genesis: bool,
+    ) -> Result<Self, NodeError> {
         if config.rpc_rate_limit_per_minute == 0 {
             return Err(NodeError::Configuration(
                 "rpc_rate_limit_per_minute must be positive".into(),
@@ -689,9 +802,8 @@ impl Node {
                 "admin_token_env is required when listening beyond localhost".into(),
             ));
         }
-        let mut chain = Chain::new(config.genesis()?, NexusProofVerifier)?;
         let mut store = BlockStore::open(&config.data_dir)?;
-        store.replay(&mut chain)?;
+        let chain = store.replay(config.genesis()?, NexusProofVerifier, replay_from_genesis)?;
         let peers = config
             .peers
             .iter()
@@ -909,6 +1021,7 @@ impl Node {
         let mut store = self.lock_store()?;
         store.append_blocks(&[block])?;
         *chain = staged;
+        self.maybe_checkpoint_finalized(&chain, &mut store, false);
         self.inner
             .metrics
             .accepted_blocks
@@ -962,6 +1075,7 @@ impl Node {
             store.replace(candidate.blocks())?;
         }
         *chain = candidate;
+        self.maybe_checkpoint_finalized(&chain, &mut store, false);
 
         let included_transactions: BTreeSet<Hash> = suffix
             .iter()
@@ -1457,6 +1571,43 @@ impl Node {
         }
     }
 
+    fn maybe_checkpoint_finalized(
+        &self,
+        chain: &Chain<NexusProofVerifier>,
+        store: &mut BlockStore,
+        force: bool,
+    ) {
+        let finalized_height = chain.height().saturating_sub(chain.max_reorg_depth());
+        if finalized_height == 0 || finalized_height <= store.last_snapshot_height {
+            return;
+        }
+        if !force
+            && finalized_height.saturating_sub(store.last_snapshot_height)
+                < SNAPSHOT_INTERVAL_BLOCKS
+        {
+            return;
+        }
+        let Ok(prefix) = chain.prefix_clone(finalized_height) else {
+            return;
+        };
+        let Ok(snapshot) = prefix.export_snapshot() else {
+            return;
+        };
+        if let Err(error) = store.save_snapshot(&snapshot) {
+            warn!(%error, finalized_height, "failed to save finalized state snapshot");
+        }
+    }
+
+    fn save_finalized_snapshot_on_shutdown(&self) {
+        let Ok(chain) = self.lock_chain() else {
+            return;
+        };
+        let Ok(mut store) = self.lock_store() else {
+            return;
+        };
+        self.maybe_checkpoint_finalized(&chain, &mut store, true);
+    }
+
     fn record_finality_conflict(
         &self,
         peer: &str,
@@ -1531,7 +1682,14 @@ async fn rate_limit_middleware(
 }
 
 pub async fn serve(config: NodeConfig) -> Result<(), NodeError> {
-    let node = Node::open(&config)?;
+    serve_with_options(config, false).await
+}
+
+pub async fn serve_with_options(
+    config: NodeConfig,
+    replay_from_genesis: bool,
+) -> Result<(), NodeError> {
+    let node = Node::open_with_options(&config, replay_from_genesis)?;
     let listener = TcpListener::bind(config.listen).await?;
     if let Ok(mut slot) = node.inner.gossip_rx.lock() {
         if let Some(rx) = slot.take() {
@@ -1558,6 +1716,7 @@ pub async fn serve(config: NodeConfig) -> Result<(), NodeError> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+    node.save_finalized_snapshot_on_shutdown();
     Ok(())
 }
 
@@ -3930,9 +4089,10 @@ mod tests {
         raw.write_all(&[10, 0, 0, 0, 1, 2]).unwrap();
         drop(raw);
 
-        let mut restored = Chain::new(genesis(), MockVerifier).unwrap();
         let mut reopened_for_replay = BlockStore::open(directory.path()).unwrap();
-        reopened_for_replay.replay(&mut restored).unwrap();
+        let restored = reopened_for_replay
+            .replay(genesis(), MockVerifier, false)
+            .unwrap();
         assert_eq!(restored.height(), 1);
         assert_eq!(restored.tip(), chain.tip());
         assert_eq!(restored.balance(address(9)), 5);
@@ -3940,10 +4100,9 @@ mod tests {
 
         reopened_for_replay.replace(&[]).unwrap();
         drop(reopened_for_replay);
-        let mut replaced = Chain::new(genesis(), MockVerifier).unwrap();
-        BlockStore::open(directory.path())
+        let replaced = BlockStore::open(directory.path())
             .unwrap()
-            .replay(&mut replaced)
+            .replay(genesis(), MockVerifier, false)
             .unwrap();
         assert_eq!(replaced.height(), 0);
     }
@@ -4668,5 +4827,114 @@ mod tests {
         assert!(node.try_reserve_gossip_bytes(2048).is_none());
         drop(first);
         assert!(node.try_reserve_gossip_bytes(2048).is_some());
+    }
+
+    #[test]
+    fn finalized_snapshot_restores_state_and_tampering_falls_back_to_genesis() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = key(1);
+        let miner = address(2);
+        let job = nexus_chain::Job {
+            program: b"mock-program".to_vec(),
+            public_input: vec![],
+            exit_code: 0,
+        };
+        let genesis = Genesis {
+            config: ChainConfig {
+                chain_id: Hash::digest(b"snapshot-test"),
+                block_reward: 100,
+                max_supply: 10_000,
+                minimum_job_bounty: 10,
+                treasury_share_bps: 500,
+                treasury_address: address(9),
+                max_reorg_depth: 1,
+            },
+            allocations: BTreeMap::from([(Address::from(&owner), 1_000)]),
+        };
+        let mut chain = Chain::new(genesis.clone(), MockVerifier).unwrap();
+        let genesis_hash = chain.genesis_hash();
+        let mut store = BlockStore::open(directory.path()).unwrap();
+
+        for height in 1..=3_u64 {
+            let tx = Transaction::signed_job(
+                &owner,
+                chain.chain_id(),
+                genesis_hash,
+                job.clone(),
+                20,
+                1,
+                height - 1,
+            )
+            .unwrap();
+            let job_id = tx.id().unwrap();
+            let context = chain.work_context(job_id, miner);
+            let mut expected = context.associated_data();
+            expected.extend_from_slice(&job.program_hash().0);
+            let proof = Hash::digest(&expected).0.to_vec();
+            let claim = WorkClaim {
+                job_id,
+                public_output: vec![],
+                proof,
+            };
+            let block = Block::new(
+                height,
+                chain.tip(),
+                height * 10,
+                miner,
+                vec![tx],
+                vec![claim],
+            )
+            .unwrap();
+            chain.add_block_at(block.clone(), height * 10).unwrap();
+            store.append_blocks(&[block]).unwrap();
+        }
+
+        // Save finalized snapshot at height 2 (with block 3 left unfinalized above snapshot).
+        let finalized_prefix = chain.prefix_clone(2).unwrap();
+        let snapshot = finalized_prefix.export_snapshot().unwrap();
+        store.save_snapshot(&snapshot).unwrap();
+        drop(store);
+
+        // Using a rejecting verifier for the finalized prefix proves heights 1..=2 load from snapshot,
+        // while height 3 still runs MockVerifier.
+        #[derive(Clone, Copy)]
+        struct TailOnlyVerifier;
+        impl UsefulWorkVerifier for TailOnlyVerifier {
+            type Error = nexus_chain::ChainError;
+            fn verify(
+                &self,
+                job: &nexus_chain::Job,
+                claim: &WorkClaim,
+                context: nexus_chain::WorkContext,
+            ) -> Result<(), Self::Error> {
+                MockVerifier
+                    .verify(job, claim, context)
+                    .map_err(|_| nexus_chain::ChainError::InvalidUsefulWork("bad".into()))
+            }
+        }
+        let mut reopened = BlockStore::open(directory.path()).unwrap();
+        let restored = reopened
+            .replay(genesis.clone(), TailOnlyVerifier, false)
+            .unwrap();
+        assert_eq!(restored.height(), 3);
+        assert_eq!(restored.tip(), chain.tip());
+        assert_eq!(restored.balance(miner), chain.balance(miner));
+        assert_eq!(restored.balance(address(9)), chain.balance(address(9)));
+
+        // --replay-from-genesis bypasses the snapshot and yields identical state.
+        let full_replay = reopened
+            .replay(genesis.clone(), MockVerifier, true)
+            .unwrap();
+        assert_eq!(full_replay.tip(), chain.tip());
+        assert_eq!(full_replay.total_supply(), chain.total_supply());
+
+        // Tampering with the snapshot file triggers safe fallback to full genesis replay.
+        let snap_path = directory.path().join(STATE_SNAPSHOT_FILE);
+        let mut bytes = fs::read(&snap_path).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&snap_path, bytes).unwrap();
+        let recovered = reopened.replay(genesis, MockVerifier, false).unwrap();
+        assert_eq!(recovered.tip(), chain.tip());
+        assert_eq!(recovered.balance(miner), chain.balance(miner));
     }
 }

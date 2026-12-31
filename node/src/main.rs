@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use nexus_node::{serve, NodeConfig};
+use nexus_node::{serve_with_options, NodeConfig};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -10,6 +10,9 @@ struct Cli {
     /// Path to the node's JSON configuration.
     #[arg(long, default_value = "nexus-node.json")]
     config: PathBuf,
+    /// Verify the entire block log from genesis instead of loading a finalized state snapshot.
+    #[arg(long)]
+    replay_from_genesis: bool,
 }
 
 #[tokio::main]
@@ -20,6 +23,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let cli = Cli::parse();
-    serve(NodeConfig::from_path(cli.config)?).await?;
+    serve_with_options(NodeConfig::from_path(cli.config)?, cli.replay_from_genesis).await?;
     Ok(())
 }
