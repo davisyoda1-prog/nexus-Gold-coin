@@ -301,27 +301,37 @@ impl Miner {
             return Ok(());
         };
         let id = hex::encode(job.id.0);
-        let max_job_response_bytes = self
-            .config
-            .max_program_bytes
-            .saturating_add(self.config.max_public_input_bytes)
-            .saturating_add(MAX_JOB_OVERHEAD_BYTES);
-        let pending: PendingJobInfo = get_json(
+        let max_job_response_bytes = self.job_response_budget();
+        let pending: PendingJobInfo = match get_json(
             &self.client,
             &format!("{}/v1/jobs/{id}", self.node_url),
             max_job_response_bytes,
         )
-        .await?;
+        .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.defer(job.id);
+                return Err(error);
+            }
+        };
         if let Err(error) = self.validate_job_size(&pending) {
             self.defer(job.id);
             return Err(error);
         }
-        let tx: Transaction = get_json(
+        let tx: Transaction = match get_json(
             &self.client,
             &format!("{}/v1/transactions/{id}", self.node_url),
-            max_job_response_bytes.saturating_mul(2),
+            max_job_response_bytes,
         )
-        .await?;
+        .await
+        {
+            Ok(tx) => tx,
+            Err(error) => {
+                self.defer(job.id);
+                return Err(error);
+            }
+        };
         if let Err(error) = self.authenticate_job_transaction(job.id, &pending, &tx) {
             self.defer(job.id);
             return Err(error);
@@ -382,6 +392,15 @@ impl Miner {
         info!(job_id = %id, bounty = job.bounty, "proved job and mined block");
         self.failures.remove(&job.id);
         Ok(())
+    }
+
+    fn job_response_budget(&self) -> usize {
+        // Serde encodes byte vectors as JSON integer arrays (up to 4 bytes per byte: "255,").
+        self.config
+            .max_program_bytes
+            .saturating_mul(4)
+            .saturating_add(self.config.max_public_input_bytes.saturating_mul(4))
+            .saturating_add(MAX_JOB_OVERHEAD_BYTES)
     }
 
     fn validate_job_size(&self, pending: &PendingJobInfo) -> Result<(), MinerError> {
@@ -879,5 +898,22 @@ mod tests {
             miner.private_input(job_id),
             Err(MinerError::Job(_))
         ));
+
+        let worst_case_tx = Transaction::signed_job(
+            &owner,
+            chain_id,
+            genesis_hash,
+            nexus_chain::Job {
+                program: vec![255_u8; miner.config.max_program_bytes],
+                public_input: vec![255_u8; miner.config.max_public_input_bytes],
+                exit_code: 0,
+            },
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        let json_len = serde_json::to_vec(&worst_case_tx).unwrap().len();
+        assert!(json_len <= miner.job_response_budget());
     }
 }

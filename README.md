@@ -163,25 +163,23 @@ environment variable named by `admin_token_env`; the example uses
 memory. The node also exposes `/v1/transactions/{id}` (full confirmed or pending
 transaction lookup for miner job verification) and enforces public RPC write
 rate limits, endpoint-specific body limits, request timeouts, and a global
-concurrency bound. Separate consensus-level job/proof limits are enforced during
-block validation, synchronization, and replay: untrusted ELF job programs are
-bounded to `16 MiB` raw bytes, `8 MiB` cumulative LOAD/NOTE memory and data-image
-spans, `262,144` instructions (`1 << 18`), and Stwo proof trace `log_size <= 18`.
-Outbound peer requests also have connect and total timeouts.
+concurrency bound. Outbound peer requests also have connect and total timeouts.
 
-New public job transactions are signature-checked before bounded ELF parsing.
-The parser limits the file to 16 MiB, each header table to 1,024 entries,
-aggregate rounded segment bytes and each data-image span to 8 MiB, and
-word/section checks and section-name scanning work to 16 Mi each. The 4 MiB
-transaction HTTP body limit also applies. Job admissions have at most two
-concurrent slots; jobs and public work share at most four, with lower limits
-for small `rpc_max_concurrent_requests`. Saturated admissions return HTTP 429,
-and slots remain occupied until blocking work ends, even after a timeout.
+Consensus-level ELF and proof limits are enforced by `NexusProofVerifier`
+during job validation, block submission, peer synchronization, and replay:
+untrusted ELF job programs are bounded to `16 MiB` raw file bytes, `1,024`
+entries per header table, `8 MiB` cumulative word-rounded LOAD/NOTE segment
+bytes, `8 MiB` per data-image span (and up to `32 MiB` decoded data), `16 Mi`
+word/section checks and section-name scanning work, `262,144` instructions
+(`1 << 18`), and Stwo proof trace `log_size <= 18`.
 
-These are **RPC admission policies, not consensus rules**. Block submission,
-peer sync and replay are not subject to these ELF resource limits and can still
-encounter resource-intensive legacy parsing. Admission also reparses accepted
-jobs under the chain mutex, which can delay other chain-dependent requests.
+Separate **RPC admission policies** protect node responsiveness: new public
+job transactions are signature- and balance-checked before bounded ELF parsing,
+the `4 MiB` transaction HTTP body limit applies, and concurrency semaphores cap
+job admissions at two concurrent slots and shared expensive operations (jobs and
+public work) at four slots (with lower limits for small
+`rpc_max_concurrent_requests`). Saturated admissions return HTTP 429, and slots
+remain occupied until blocking work ends, even after a timeout.
 
 A provider-neutral, non-root three-node deployment with persistent volumes,
 health checks, resource limits, metrics, and backup instructions is available
