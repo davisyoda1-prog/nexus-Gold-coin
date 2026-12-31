@@ -1,10 +1,11 @@
 [package]
 name = "nexus-faucet"
-authors = { workspace = true }
+authors = ["Gary Davis"]
+license = "Apache-2.0"
 version = { workspace = true }
 edition = { workspace = true }
-homepage = { workspace = true }
-repository = { workspace = true }
+homepage = "https://davisyoda1-prog.github.io/nexus-Gold-coin/"
+repository = "https://github.com/davisyoda1-prog/nexus-Gold-coin"
 publish = { workspace = true }
 keywords = { workspace = true }
 categories = { workspace = true }

@@ -33,6 +33,7 @@ install -m 0755 "$miner_binary" "$staging_dir/nexus-miner"
 install -m 0755 node/dist/install.sh "$staging_dir/install.sh"
 install -m 0644 node/dist/INSTALL.txt "$staging_dir/INSTALL.txt"
 install -m 0644 LICENSE "$staging_dir/LICENSE"
+install -m 0644 LICENSE-NEXUS-GOLD "$staging_dir/LICENSE-NEXUS-GOLD"
 install -m 0644 NOTICE "$staging_dir/NOTICE"
 sed "s|\\.nexus-gold-testnet|/home/CHROMEBOOK_USER/nexus-gold/data|" \
     node/nexus-node.example.json > "$staging_dir/nexus-node.json"

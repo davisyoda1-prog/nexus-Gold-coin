@@ -9,14 +9,16 @@ vm/, prover/, prover2/, runtime/, sdk/, core/, common/, and precompiles/)
 remain copyright (c) 2025 Nexus Laboratories, Inc. and are governed by the
 Business Source License 1.1 in LICENSE.
 
-2. Original Nexus Gold Additions
+2. Original Nexus Gold Additions (Apache-2.0)
 The original Nexus Gold Layer 1 components, documentation, deployment assets,
 and website additions created in this repository (including chain/, node/,
 wallet/, faucet/, explorer/, miner/, website/, scripts/, deploy/, and
-docs/consensus.md) are authored by Gary Davis. As derivative and integrated
-components of the Nexus zkVM 3.0 codebase, distribution and production use
-remain subject to the terms of LICENSE unless and until modified under a
-separate written license after review by qualified legal counsel.
+docs/consensus.md) are copyright (c) 2026 Gary Davis and are licensed under
+the Apache License, Version 2.0 in LICENSE-NEXUS-GOLD. Integrated builds or
+combined distributions that incorporate Nexus zkVM 3.0 components remain
+subject to the Business Source License 1.1 terms in LICENSE unless and until
+modified under a separate written agreement after review by qualified legal
+counsel.
 
 3. Non-Affiliation & Testnet Notice
 Nexus Gold (NXG) is an independent experimental public testnet with no

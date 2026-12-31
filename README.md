@@ -18,9 +18,10 @@ authorization.
 > **Independent Project Notice:** Nexus Gold (`NXG`) is an independent
 > experimental public testnet built on the retained Nexus zkVM 3.0 core
 > ([specification](./specification/zkvm-spec-3.0.pdf), governed by
-> [LICENSE](./LICENSE) and [NOTICE](./NOTICE)). It is not affiliated with,
-> sponsored by, or endorsed by Nexus Laboratories, Inc. or `nexus.xyz`, and
-> testnet `NXG` has no monetary value.
+> [LICENSE](./LICENSE), [LICENSE-NEXUS-GOLD](./LICENSE-NEXUS-GOLD), and
+> [NOTICE](./NOTICE)). It is not affiliated with, sponsored by, or endorsed by
+> Nexus Laboratories, Inc. or `nexus.xyz`, and testnet `NXG` has no monetary
+> value.
 
 *Both the underlying zkVM and Nexus Gold Layer 1 are in an experimental alpha
 stage and are not currently recommended for production or value-bearing use.*
@@ -301,6 +302,8 @@ That said, the Nexus zkVM is also designed to be extensible. Source-available co
 ### Learn More
 
 - **Consensus & Fork-Choice Spec:** [docs/consensus.md](./docs/consensus.md)
+- **Security Policy:** [SECURITY.md](./SECURITY.md)
+- **Licensing & Attribution:** [LICENSE-NEXUS-GOLD](./LICENSE-NEXUS-GOLD) (original Nexus Gold additions), [LICENSE](./LICENSE) (upstream zkVM 3.0), [NOTICE](./NOTICE)
 - **Three-Node Docker Deployment:** [deploy/docker-compose/README.md](./deploy/docker-compose/README.md)
 - **Live Static Explorer & Docs:** [https://davisyoda1-prog.github.io/nexus-Gold-coin/](https://davisyoda1-prog.github.io/nexus-Gold-coin/)
 - **Upstream Nexus zkVM 3.0 Spec:** [specification/zkvm-spec-3.0.pdf](./specification/zkvm-spec-3.0.pdf)
