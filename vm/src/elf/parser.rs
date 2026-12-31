@@ -66,6 +66,12 @@ pub struct ParsedElfData {
 /// The maximum size of the memory in bytes.
 const MAXIMUM_MEMORY_SIZE: u32 = u32::MAX;
 
+pub(super) const MAX_UNTRUSTED_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UNTRUSTED_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_UNTRUSTED_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_UNTRUSTED_HEADERS: usize = 1024;
+const MAX_UNTRUSTED_SECTION_CHECKS: u64 = 16 * 1024 * 1024;
+
 /// Defines the allowed sections for Harvard architecture:
 /// - Instruction memory: .text
 /// - Data memory: .data, .sdata, .rodata
@@ -138,6 +144,10 @@ pub fn validate_elf_header(header: &FileHeader<LittleEndian>) -> Result<()> {
 /// This function extracts and validates key information from a program header segment,
 /// including the virtual address, file size, memory size, and offset.
 fn parse_segment_info(segment: &ProgramHeader) -> Result<(u32, u32, u32)> {
+    parse_segment_info_inner(segment, false)
+}
+
+fn parse_segment_info_inner(segment: &ProgramHeader, untrusted: bool) -> Result<(u32, u32, u32)> {
     // Convert virtual address to u32 and check for validity
     let virtual_address: u32 = segment
         .p_vaddr
@@ -168,11 +178,26 @@ fn parse_segment_info(segment: &ProgramHeader) -> Result<(u32, u32, u32)> {
     }
 
     // Ensure file_size <= mem_size and the total size does not exceed the maximum memory size
-    if (file_size <= mem_size) && (mem_size + offset < MAXIMUM_MEMORY_SIZE) {
-        Ok((virtual_address, offset, mem_size))
-    } else {
-        Err(ParserError::SegmentSizeExceedsMemorySize.into())
+    if !untrusted {
+        return if (file_size <= mem_size) && (mem_size + offset < MAXIMUM_MEMORY_SIZE) {
+            Ok((virtual_address, offset, mem_size))
+        } else {
+            Err(ParserError::SegmentSizeExceedsMemorySize.into())
+        };
     }
+    if file_size > mem_size {
+        return Err(ParserError::SegmentSizeExceedsMemorySize.into());
+    }
+
+    // The parser consumes whole words, including a final partial word.
+    let rounded_size = u64::from(mem_size).div_ceil(WORD_SIZE as u64) * WORD_SIZE as u64;
+    if u64::from(virtual_address) + rounded_size > u64::from(MAXIMUM_MEMORY_SIZE) {
+        return Err(ParserError::InvalidSegmentAddress.into());
+    }
+    if u64::from(offset) + rounded_size >= u64::from(MAXIMUM_MEMORY_SIZE) {
+        return Err(ParserError::SegmentSizeExceedsMemorySize.into());
+    }
+    Ok((virtual_address, offset, mem_size))
 }
 
 /// Builds a map of allowed ELF sections and their address ranges.
@@ -181,6 +206,7 @@ fn parse_segment_info(segment: &ProgramHeader) -> Result<(u32, u32, u32)> {
 /// and creates a map of section names to their start and end addresses.
 fn create_allowed_section_map<'a>(
     elf: &'a ElfBytes<LittleEndian>,
+    untrusted: bool,
 ) -> Result<HashMap<&'a str, (u64, u64)>> {
     // Retrieve section headers and string table
     let (section_headers_opt, string_table_opt) = elf
@@ -188,13 +214,41 @@ fn create_allowed_section_map<'a>(
         .map_err(ParserError::ELFError)?;
     let section_headers = section_headers_opt.ok_or(ParserError::NoSectionHeader)?;
     let string_table = string_table_opt.ok_or(ParserError::NoStringTable)?;
+    if untrusted {
+        let string_index = if elf.ehdr.e_shstrndx == abi::SHN_XINDEX {
+            section_headers
+                .get(0)
+                .map_err(ParserError::ELFError)?
+                .sh_link as usize
+        } else {
+            elf.ehdr.e_shstrndx as usize
+        };
+        let string_bytes = section_headers
+            .get(string_index)
+            .map_err(ParserError::ELFError)?
+            .sh_size;
+        if string_bytes
+            .checked_mul(section_headers.len() as u64)
+            .ok_or(ParserError::ResourceLimitExceeded("section name bytes"))?
+            > MAX_UNTRUSTED_FILE_BYTES as u64
+        {
+            return Err(ParserError::ResourceLimitExceeded("section name bytes").into());
+        }
+    }
 
     // Build the section map
     let mut section_map = HashMap::new();
     for section_header in section_headers.iter() {
-        let section_name = string_table
-            .get(section_header.sh_name as usize)
-            .map_err(|_| ParserError::NoStringTable)?;
+        // Get the section name
+        let section_name = if untrusted {
+            string_table
+                .get(section_header.sh_name as usize)
+                .map_err(ParserError::ELFError)?
+        } else {
+            string_table
+                .get(section_header.sh_name as usize)
+                .map_err(|_| ParserError::NoStringTable)?
+        };
 
         // Check if the section name starts with any of the allowed prefixes
         if ALLOWED_SECTIONS
@@ -203,7 +257,17 @@ fn create_allowed_section_map<'a>(
         {
             // Calculate start and end addresses of the section
             let start_address = section_header.sh_offset;
-            let end_address = start_address.saturating_add(section_header.sh_size);
+            let end_address = if untrusted {
+                let end = start_address
+                    .checked_add(section_header.sh_size)
+                    .ok_or(ParserError::InvalidOffsetInSection)?;
+                if end > u32::MAX as u64 {
+                    return Err(ParserError::InvalidSectionOffset(end).into());
+                }
+                end
+            } else {
+                start_address.saturating_add(section_header.sh_size)
+            };
             section_map.insert(section_name, (start_address, end_address));
         }
     }
@@ -517,17 +581,66 @@ fn debug_segment_info(segment: &ProgramHeader, section_map: &HashMap<&str, (u64,
 /// # Errors
 ///
 /// Returns a `ParserError` if any parsing or validation errors occur.
-#[allow(dead_code)]
 pub fn parse_segments(elf: &ElfBytes<LittleEndian>, data: &[u8]) -> Result<ParsedElfData> {
-    parse_segments_bounded(elf, data, usize::MAX, usize::MAX)
+    parse_segments_inner(elf, data, false, usize::MAX, usize::MAX)
 }
 
-pub fn parse_segments_bounded(
+pub(super) fn parse_segments_untrusted_bounded(
     elf: &ElfBytes<LittleEndian>,
     data: &[u8],
     max_decoded_bytes: usize,
     max_instructions: usize,
 ) -> Result<ParsedElfData> {
+    parse_segments_inner(elf, data, true, max_decoded_bytes, max_instructions)
+}
+
+fn parse_segments_inner(
+    elf: &ElfBytes<LittleEndian>,
+    data: &[u8],
+    untrusted: bool,
+    max_decoded_bytes: usize,
+    max_instructions: usize,
+) -> Result<ParsedElfData> {
+    let legacy_section_map = if untrusted {
+        None
+    } else {
+        Some(create_allowed_section_map(elf, false)?)
+    };
+    let segments = elf.segments().ok_or(ParserError::NoSegmentAvailable)?;
+    let section_count = elf.section_headers().map_or(0, |headers| headers.len());
+    if untrusted
+        && (segments.len() > MAX_UNTRUSTED_HEADERS || section_count > MAX_UNTRUSTED_HEADERS)
+    {
+        return Err(ParserError::ResourceLimitExceeded("header count").into());
+    }
+    // Charge every segment, including repeated/overlapping headers and zero-filled tails,
+    // before any word vectors or maps are populated.
+    if untrusted {
+        let mut total_bytes = 0u64;
+        for segment in segments
+            .iter()
+            .filter(|x| x.p_type == abi::PT_LOAD || x.p_type == abi::PT_NOTE)
+        {
+            let (_, _, size) = parse_segment_info_inner(&segment, true)?;
+            total_bytes = total_bytes
+                .checked_add(u64::from(size).div_ceil(WORD_SIZE as u64) * WORD_SIZE as u64)
+                .ok_or(ParserError::ResourceLimitExceeded("segment bytes"))?;
+            if total_bytes > MAX_UNTRUSTED_SEGMENT_BYTES {
+                return Err(ParserError::ResourceLimitExceeded("segment bytes").into());
+            }
+        }
+        if total_bytes / WORD_SIZE as u64 * section_count as u64 > MAX_UNTRUSTED_SECTION_CHECKS {
+            return Err(ParserError::ResourceLimitExceeded("section checks").into());
+        }
+    }
+    let section_map = match legacy_section_map {
+        Some(section_map) => section_map,
+        None => create_allowed_section_map(elf, true)?,
+    };
+    if untrusted {
+        validate_image_spans(&segments, &section_map)?;
+    }
+
     let mut instructions = Instructions::new();
     let mut writable_memory = RawMemoryImage::new();
     let mut readonly_memory = RawMemoryImage::new();
@@ -535,9 +648,6 @@ pub fn parse_segments_bounded(
 
     // Base address is the lowest virtual address of a program's loadable segment
     let mut base_address = u64::MAX;
-
-    let section_map = create_allowed_section_map(elf)?;
-    let segments = elf.segments().ok_or(ParserError::NoSegmentAvailable)?;
 
     // Iterate through all LOAD segments
     for segment in segments
@@ -588,6 +698,72 @@ pub fn parse_segments_bounded(
         base_address,
         nexus_metadata: metadata,
     })
+}
+
+// Bound each potential data image before building its sparse map. The image constructor
+// fills gaps linearly, so the sum of segment sizes alone cannot bound its allocation.
+fn validate_image_spans(
+    segments: &elf::parse::ParsingTable<LittleEndian, ProgramHeader>,
+    section_map: &HashMap<&str, (u64, u64)>,
+) -> Result<()> {
+    let mut spans: [Option<(u64, u64)>; 2] = [None, None];
+    for segment in segments
+        .iter()
+        .filter(|x| x.p_type == abi::PT_LOAD || x.p_type == abi::PT_NOTE)
+    {
+        let (address, offset, size) = parse_segment_info_inner(&segment, true)?;
+        let rounded_size = u64::from(size).div_ceil(WORD_SIZE as u64) * WORD_SIZE as u64;
+        // Match the parser's instruction precedence, including its lack of a lower
+        // section-address bound: every word before the largest code-section end wins.
+        let instruction_bytes = if segment.p_flags & abi::PF_X != 0 {
+            section_map
+                .iter()
+                .filter(|(name, _)| {
+                    name.starts_with(".text")
+                        || name.starts_with(".init")
+                        || name.starts_with(".fini")
+                })
+                .map(|(_, (_, end))| *end)
+                .max()
+                .unwrap_or(0)
+                .saturating_sub(u64::from(offset))
+                .div_ceil(WORD_SIZE as u64)
+                * WORD_SIZE as u64
+        } else {
+            0
+        };
+        for (name, (start, end)) in section_map {
+            let kind = if name.starts_with(".rodata") {
+                0
+            } else if !name.starts_with(".text") && !name.starts_with(".note.nexus-precompiles") {
+                1
+            } else {
+                continue;
+            };
+            let first = (start
+                .saturating_sub(u64::from(offset))
+                .div_ceil(WORD_SIZE as u64)
+                * WORD_SIZE as u64)
+                .max(instruction_bytes);
+            let last = end
+                .saturating_sub(u64::from(offset))
+                .div_ceil(WORD_SIZE as u64)
+                * WORD_SIZE as u64;
+            let last = last.min(rounded_size);
+            if first >= last {
+                continue;
+            }
+            let first = u64::from(address) + first;
+            let last = u64::from(address) + last;
+            let (low, high) = spans[kind].get_or_insert((first, last));
+            *low = (*low).min(first);
+            *high = (*high).max(last);
+            if *high - *low > MAX_UNTRUSTED_IMAGE_BYTES {
+                return Err(ParserError::ResourceLimitExceeded("memory image span").into());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

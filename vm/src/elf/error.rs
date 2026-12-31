@@ -153,16 +153,80 @@ pub enum ParserError {
     // Could not find a .text section in the ELF file
     #[error("No executable segment found")]
     NoExecutableSegment,
+
+    /// An untrusted ELF exceeds a configured parsing resource budget.
+    #[error("ELF exceeds the {0} resource limit")]
+    ResourceLimitExceeded(&'static str),
 }
 
 impl PartialEq for ParserError {
     fn eq(&self, other: &Self) -> bool {
+        if std::mem::discriminant(self) != std::mem::discriminant(other) {
+            return false;
+        }
         match (self, other) {
             (Self::ELFError(a), Self::ELFError(b)) => a.to_string() == b.to_string(),
             // This type has no data, so any instance of this error is the same as another.
             (Self::WordDecodingFailed(_), Self::WordDecodingFailed(_)) => true,
             (Self::IOError(a), Self::IOError(b)) => a.to_string() == b.to_string(),
-            (a, b) => a == b,
+            (Self::InvalidVirtualAddress(a), Self::InvalidVirtualAddress(b))
+            | (Self::InvalidSectionAddress(a), Self::InvalidSectionAddress(b))
+            | (Self::InvalidSectionOffset(a), Self::InvalidSectionOffset(b))
+            | (Self::InvalidPrecompileSize(a), Self::InvalidPrecompileSize(b)) => a == b,
+            (Self::InvalidSectionIndex(a), Self::InvalidSectionIndex(b))
+            | (Self::TooManyPrecompiles(a), Self::TooManyPrecompiles(b))
+            | (Self::DuplicatePrecompile(a), Self::DuplicatePrecompile(b))
+            | (Self::MissingPrecompile(a), Self::MissingPrecompile(b)) => a == b,
+            (Self::ParseIntError(a), Self::ParseIntError(b)) => a == b,
+            (Self::Utf8Error(a), Self::Utf8Error(b)) => a == b,
+            (Self::ResourceLimitExceeded(a), Self::ResourceLimitExceeded(b)) => a == b,
+            // The remaining variants carry no data and already have matching discriminants.
+            _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ParserError;
+
+    #[test]
+    fn resource_limit_equality_compares_budget_without_recursion() {
+        assert_eq!(
+            ParserError::ResourceLimitExceeded("segment bytes"),
+            ParserError::ResourceLimitExceeded("segment bytes")
+        );
+        assert_ne!(
+            ParserError::ResourceLimitExceeded("segment bytes"),
+            ParserError::ResourceLimitExceeded("memory image span")
+        );
+        assert_ne!(
+            ParserError::ResourceLimitExceeded("segment bytes"),
+            ParserError::InvalidSegmentAddress
+        );
+        assert_ne!(
+            ParserError::InvalidSegmentAddress,
+            ParserError::ResourceLimitExceeded("segment bytes")
+        );
+    }
+
+    #[test]
+    fn parser_error_equality_compares_variants_and_payloads() {
+        assert_eq!(
+            ParserError::InvalidSegmentAddress,
+            ParserError::InvalidSegmentAddress
+        );
+        assert_ne!(
+            ParserError::InvalidSegmentAddress,
+            ParserError::InvalidFileSize
+        );
+        assert_eq!(
+            ParserError::InvalidVirtualAddress(1),
+            ParserError::InvalidVirtualAddress(1)
+        );
+        assert_ne!(
+            ParserError::InvalidVirtualAddress(1),
+            ParserError::InvalidVirtualAddress(2)
+        );
     }
 }

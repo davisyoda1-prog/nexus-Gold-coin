@@ -163,6 +163,20 @@ memory. Public write routes have per-client rate limits, endpoint-specific body
 limits, request timeouts, and a global concurrency bound. Outbound peer requests
 also have connect and total timeouts.
 
+New public job transactions are signature-checked before bounded ELF parsing.
+The parser limits the file to 16 MiB, each header table to 1,024 entries,
+aggregate rounded segment bytes and each data-image span to 8 MiB, and
+word/section checks and section-name scanning work to 16 Mi each. The 4 MiB
+transaction HTTP body limit also applies. Job admissions have at most two
+concurrent slots; jobs and public work share at most four, with lower limits
+for small `rpc_max_concurrent_requests`. Saturated admissions return HTTP 429,
+and slots remain occupied until blocking work ends, even after a timeout.
+
+These are **RPC admission policies, not consensus rules**. Block submission,
+peer sync and replay are not subject to these ELF resource limits and can still
+encounter resource-intensive legacy parsing. Admission also reparses accepted
+jobs under the chain mutex, which can delay other chain-dependent requests.
+
 A provider-neutral, non-root three-node deployment with persistent volumes,
 health checks, resource limits, metrics, and backup instructions is available
 in [deploy/docker-compose](deploy/docker-compose/README.md).
@@ -184,8 +198,6 @@ argument. Its backend endpoints are:
 | `POST` | `/v1/claim` | Request the fixed testnet claim for an address |
 
 Keep the faucet behind a TLS reverse proxy before making it publicly reachable.
-Only proxy IPs listed in `trusted_proxy_ips` may supply `X-Forwarded-For`; the
-proxy must overwrite that header rather than append untrusted client input.
 The owner treasury wallet must never be configured as the faucet wallet.
 
 Start the restricted explorer gateway after the node and faucet:
@@ -195,11 +207,44 @@ nexus-explorer --config "$HOME/nexus-gold/nexus-explorer.json"
 ```
 
 Open `http://127.0.0.1:8081`. For public operation, terminate TLS at a hardened
-reverse proxy and list only the proxy IPs in `trusted_proxy_ips` (the proxy
-must overwrite `X-Forwarded-For` with the real client IP before forwarding so
-the explorer forwards the real client IP to the faucet). The explorer uses
-compact node responses, enforces response limits, applies a restrictive Content
-Security Policy, and never receives the node administrative token.
+reverse proxy. The explorer uses compact node responses, enforces response
+limits, applies a restrictive Content Security Policy, and never receives the
+node administrative token.
+
+**Proxy trust and faucet limits:** Both services default to an empty
+`trusted_proxy_ips` list, including in the example configs; existing config
+files are not changed. With no trusted proxies each service ignores inbound
+`X-Forwarded-For` and uses the TCP peer. In particular, when the explorer
+forwards claims to an unconfigured faucet, all explorer users share the
+explorer's IP-based cooldown and daily limit. Claims still work, but one user
+can temporarily prevent others from claiming. Address and total limits remain
+in effect.
+
+To preserve per-client limits through a gateway, configure each service
+separately: the explorer trusts the actual source IPs of its ingress proxies,
+and the faucet trusts the actual source IP used by the explorer. For a direct
+connection to the explorer, leave its trust list empty. List every trusted hop
+in a multi-proxy chain, not client IPs or entire shared networks. Each trusted
+proxy must either overwrite the header with the verified client IP or append
+the actual TCP peer; configure the public edge to discard incoming forwarded
+headers. The explorer sends the faucet a single resolved address. A service
+ignores the header from an untrusted TCP peer; from a trusted peer it validates
+all comma-separated addresses across all header fields and walks right to left
+through trusted hops to the first untrusted address. If all addresses are
+trusted it uses the leftmost; a missing header uses the TCP peer. Invalid
+trusted headers are rejected. Only bare IPv4 or IPv6 addresses are supported.
+
+An IP allowlist is not authentication: anyone able to connect using a trusted
+source IP can forge client addresses and evade IP limits. **Loopback alone
+cannot distinguish the explorer or reverse proxy from other local clients.**
+Do not trust `127.0.0.1` or `::1` unless access to that listener and source is
+restricted to the intended proxy (for example with isolation and network
+policy); otherwise use dedicated, isolated proxy source addresses. The same
+warning applies to shared NATs, container networks, and other shared addresses.
+Avoid exposing the faucet directly to clients that share a trusted proxy IP.
+Review existing configs explicitly: previously configured loopback entries
+remain trusted and may be unsafe. Verify actual peer addresses and firewall
+rules in the deployed topology before enabling trust.
 
 A static public landing page and read-only explorer console for GitHub Pages is
 also included under [website/](./website) and deployed via

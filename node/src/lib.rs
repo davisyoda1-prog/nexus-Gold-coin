@@ -60,7 +60,10 @@ const MAX_SYNC_BATCH_BLOCKS: u64 = 64;
 const MAX_SYNC_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_GOSSIP: usize = 16;
 const MAX_GOSSIP_QUEUE: usize = 2048;
-const MAX_CONCURRENT_WORK_VERIFICATIONS: usize = 4;
+// The shared cap also limits work to the chain's four verification slots and
+// reserves blocking capacity for other RPCs.
+const MAX_CONCURRENT_PUBLIC_OPERATIONS: usize = 4;
+const MAX_CONCURRENT_JOB_ADMISSIONS: usize = 2;
 const MAX_PEERS: usize = 256;
 const MAX_RATE_CLIENTS: usize = 10_000;
 const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
@@ -607,8 +610,10 @@ struct NodeInner {
     rpc_rate_limit_per_minute: u32,
     rpc_timeout: Duration,
     rpc_max_concurrent_requests: usize,
+    minimum_job_bounty: u64,
     blocking_semaphore: Arc<Semaphore>,
-    work_semaphore: Arc<Semaphore>,
+    public_expensive_semaphore: Arc<Semaphore>,
+    job_admission_semaphore: Arc<Semaphore>,
     gossip_semaphore: Arc<Semaphore>,
     gossip_tx: mpsc::Sender<GossipItem>,
     gossip_rx: Mutex<Option<mpsc::Receiver<GossipItem>>>,
@@ -660,9 +665,6 @@ impl Node {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let (gossip_tx, gossip_rx) = mpsc::channel(MAX_GOSSIP_QUEUE);
-        let work_permits = config
-            .rpc_max_concurrent_requests
-            .clamp(1, MAX_CONCURRENT_WORK_VERIFICATIONS);
         Ok(Self {
             inner: Arc::new(NodeInner {
                 chain: Mutex::new(chain),
@@ -676,8 +678,24 @@ impl Node {
                 rpc_rate_limit_per_minute: config.rpc_rate_limit_per_minute,
                 rpc_timeout: Duration::from_secs(config.rpc_timeout_seconds),
                 rpc_max_concurrent_requests: config.rpc_max_concurrent_requests,
-                blocking_semaphore: Arc::new(Semaphore::new(config.rpc_max_concurrent_requests)),
-                work_semaphore: Arc::new(Semaphore::new(work_permits)),
+                minimum_job_bounty: config.minimum_job_bounty,
+                // A single configured slot needs one additional slot so work
+                // verification cannot monopolize all shared blocking capacity.
+                blocking_semaphore: Arc::new(Semaphore::new(
+                    config.rpc_max_concurrent_requests.max(2),
+                )),
+                public_expensive_semaphore: Arc::new(Semaphore::new(
+                    config
+                        .rpc_max_concurrent_requests
+                        .saturating_sub(1)
+                        .clamp(1, MAX_CONCURRENT_PUBLIC_OPERATIONS),
+                )),
+                job_admission_semaphore: Arc::new(Semaphore::new(
+                    config
+                        .rpc_max_concurrent_requests
+                        .saturating_sub(1)
+                        .clamp(1, MAX_CONCURRENT_JOB_ADMISSIONS),
+                )),
                 gossip_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GOSSIP)),
                 gossip_tx,
                 gossip_rx: Mutex::new(Some(gossip_rx)),
@@ -1295,7 +1313,13 @@ impl Node {
                 }
                 batch_bytes = batch_bytes.saturating_add(bytes);
                 let verify_block = block.clone();
-                let Ok(_permit) = self.inner.work_semaphore.clone().acquire_owned().await else {
+                let Ok(_permit) = self
+                    .inner
+                    .public_expensive_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                else {
                     valid_batch = false;
                     break;
                 };
@@ -2047,8 +2071,97 @@ async fn submit_transaction(
     let relay_node = node.clone();
     let relay_tx = transaction.clone();
     let query_node = node.clone();
-    let outcome = run_blocking(&node, move || {
+    let is_job = matches!(&transaction, Transaction::PublishJob { .. });
+    let operation = move || {
         let id = transaction.id()?;
+        {
+            let transactions = query_node.lock_transactions()?;
+            if transactions.contains_key(&id) {
+                return Ok(InsertOutcome::Duplicate(id));
+            }
+            if transactions.has_pending_nonce_conflict(id, &transaction) {
+                return Ok(InsertOutcome::Conflict);
+            }
+        }
+        // This is an RPC admission policy, not a consensus or replay rule.
+        if let Transaction::PublishJob { payload, .. } = &transaction {
+            // Transaction::verify_signature is private. This relies on
+            // validate_transaction_with_state checking signature, chain and
+            // genesis before nonce, and nonce before its unbounded parser.
+            // The admission test checks a forged over-budget job to guard that order.
+            let (auth, confirmed_balance) = {
+                let chain = query_node.lock_chain()?;
+                (
+                    chain.validate_transaction_with_state(&transaction, transaction.nonce() ^ 1, 0),
+                    chain.balance(transaction.sender()),
+                )
+            };
+            if !matches!(auth, Err(ChainError::InvalidNonce { .. })) {
+                query_node
+                    .inner
+                    .metrics
+                    .rejected_transactions
+                    .fetch_add(1, Ordering::Relaxed);
+                return match auth {
+                    Err(error) => Err(error.into()),
+                    Ok(()) => Err(NodeError::Internal(
+                        "signature precheck unexpectedly succeeded".into(),
+                    )),
+                };
+            }
+            if !payload.job.program.is_empty() {
+                let minimum = query_node.inner.minimum_job_bounty;
+                if payload.bounty < minimum {
+                    query_node
+                        .inner
+                        .metrics
+                        .rejected_transactions
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(ChainError::BountyTooSmall {
+                        minimum,
+                        actual: payload.bounty,
+                    }
+                    .into());
+                }
+                // Pending outgoing transactions cannot increase the balance,
+                // so this is a safe upper bound even for pending nonces.
+                let required = payload.bounty.checked_add(payload.fee);
+                let balance_error = match required {
+                    None => Some(ChainError::AmountOverflow),
+                    Some(required) if confirmed_balance < required => {
+                        Some(ChainError::InsufficientBalance {
+                            available: confirmed_balance,
+                            required,
+                        })
+                    }
+                    Some(_) => None,
+                };
+                if let Some(error) = balance_error {
+                    query_node
+                        .inner
+                        .metrics
+                        .rejected_transactions
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(error.into());
+                }
+                let result = std::panic::catch_unwind(|| {
+                    nexus_core::nvm::ElfFile::from_bytes_untrusted(&payload.job.program)
+                });
+                let error = match result {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(_) => Some("program validation aborted unexpectedly".into()),
+                };
+                if let Some(error) = error {
+                    query_node
+                        .inner
+                        .metrics
+                        .rejected_transactions
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(ChainError::InvalidJobProgram(error).into());
+                }
+            }
+        }
         let chain = query_node.lock_chain()?;
         let transactions = query_node.lock_transactions()?;
         if transactions.contains_key(&id) {
@@ -2093,8 +2206,12 @@ async fn submit_transaction(
             }
             Err(error) => Ok(InsertOutcome::Capacity(error.message_static())),
         }
-    })
-    .await?;
+    };
+    let outcome = if is_job {
+        run_job_admission_blocking(&node, operation).await?
+    } else {
+        run_blocking(&node, operation).await?
+    };
 
     match outcome {
         InsertOutcome::Inserted(id) => {
@@ -2749,30 +2866,63 @@ async fn run_work_blocking<T: Send + 'static>(
     node: &Node,
     operation: impl FnOnce() -> Result<T, NodeError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let work_permit = node
+    let permit = node
         .inner
-        .work_semaphore
+        .public_expensive_semaphore
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError::capacity("node verification capacity is busy"))?;
-    let blocking_permit = node
-        .inner
-        .blocking_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::internal("node blocking semaphore closed"))?;
-    task::spawn_blocking(move || {
-        let _work_permit = work_permit;
-        let _blocking_permit = blocking_permit;
+        .map_err(|error| match error {
+            tokio::sync::TryAcquireError::NoPermits => {
+                ApiError::capacity("work verification capacity exceeded")
+            }
+            tokio::sync::TryAcquireError::Closed => {
+                ApiError::internal("work verification semaphore closed")
+            }
+        })?;
+    run_blocking(node, move || {
+        let _permit = permit;
         operation()
     })
     .await
-    .map_err(|error| {
-        warn!(%error, "blocking node verification task failed");
-        ApiError::internal("internal node error")
-    })?
-    .map_err(ApiError::from)
+}
+
+async fn run_job_admission_blocking<T: Send + 'static>(
+    node: &Node,
+    operation: impl FnOnce() -> Result<T, NodeError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let job_permit = node
+        .inner
+        .job_admission_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|error| match error {
+            tokio::sync::TryAcquireError::NoPermits => {
+                ApiError::capacity("job admission capacity exceeded")
+            }
+            tokio::sync::TryAcquireError::Closed => {
+                ApiError::internal("job admission semaphore closed")
+            }
+        })?;
+    // Share the public expensive-work budget so jobs and work together cannot
+    // occupy all blocking permits, while independently limiting job parsing.
+    let public_permit = node
+        .inner
+        .public_expensive_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|error| match error {
+            tokio::sync::TryAcquireError::NoPermits => {
+                ApiError::capacity("public work capacity exceeded")
+            }
+            tokio::sync::TryAcquireError::Closed => {
+                ApiError::internal("public work semaphore closed")
+            }
+        })?;
+    run_blocking(node, move || {
+        let _permits = (job_permit, public_permit);
+        operation()
+    })
+    .await
 }
 
 async fn read_bounded_json_sized<T: DeserializeOwned>(
@@ -2829,19 +2979,32 @@ fn resolve_client_ip(
     if !trusted_proxies.contains(&peer) {
         return Ok(peer);
     }
-    let Some(forwarded) = headers.get("x-forwarded-for") else {
+    let forwarded = headers.get_all("x-forwarded-for");
+    if forwarded.iter().next().is_none() {
         return Ok(peer);
-    };
-    let forwarded = forwarded
-        .to_str()
-        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
-    forwarded
-        .split(',')
-        .next()
-        .map(str::trim)
-        .ok_or_else(|| ApiError::bad_request("empty X-Forwarded-For header"))?
-        .parse()
-        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For client address"))
+    }
+    let mut addresses = Vec::new();
+    for field in &forwarded {
+        let field = field
+            .to_str()
+            .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
+        for address in field.split(',') {
+            addresses.push(
+                address
+                    .trim()
+                    .parse::<IpAddr>()
+                    .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For client address"))?,
+            );
+        }
+    }
+    let mut client = peer;
+    for address in addresses.into_iter().rev() {
+        if !trusted_proxies.contains(&client) {
+            break;
+        }
+        client = address;
+    }
+    Ok(client)
 }
 
 fn validate_future_timestamp(timestamp: u64) -> Result<(), NodeError> {
@@ -3027,6 +3190,553 @@ mod tests {
             },
             allocations: BTreeMap::from([(address(1), 1_000)]),
         }
+    }
+
+    fn work_test_node(max_requests: usize) -> (tempfile::TempDir, Node) {
+        work_test_node_with_minimum(max_requests, 10)
+    }
+
+    fn work_test_node_with_minimum(
+        max_requests: usize,
+        minimum_job_bounty: u64,
+    ) -> (tempfile::TempDir, Node) {
+        let directory = tempfile::Builder::new()
+            .prefix(".node-work-test-")
+            .tempdir_in(".")
+            .unwrap();
+        let config = NodeConfig {
+            network_name: "node-work-test".into(),
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir: directory.path().into(),
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(address(1).0),
+            faucet_balance: 1_000,
+            block_reward: 100,
+            max_supply: 10_000,
+            minimum_job_bounty,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 10,
+            max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: max_requests,
+            rpc_timeout_seconds: 1,
+            trusted_proxy_ips: vec![],
+        };
+        let node = Node::open(&config).unwrap();
+        (directory, node)
+    }
+
+    #[tokio::test]
+    async fn public_transaction_admission_bounds_job_parsing() {
+        let (_directory, node) = work_test_node(4);
+        let owner = key(1);
+        let (chain_id, genesis_hash) = {
+            let chain = node.lock_chain().unwrap();
+            (chain.chain_id(), chain.genesis_hash())
+        };
+        let fixture = include_bytes!("../../vm/test/fib_10.elf").to_vec();
+        let mut oversized = fixture.clone();
+        let phoff = u32::from_le_bytes(oversized[28..32].try_into().unwrap()) as usize;
+        let phsize = u16::from_le_bytes(oversized[42..44].try_into().unwrap()) as usize;
+        let phcount = u16::from_le_bytes(oversized[44..46].try_into().unwrap()) as usize;
+        let load = (0..phcount)
+            .map(|index| phoff + index * phsize)
+            .find(|&offset| {
+                u32::from_le_bytes(oversized[offset..offset + 4].try_into().unwrap()) == 1
+            })
+            .unwrap();
+        oversized[load + 20..load + 24].copy_from_slice(&(9u32 * 1024 * 1024).to_le_bytes());
+        let make_job = |program, nonce| {
+            Transaction::signed_job(
+                &owner,
+                chain_id,
+                genesis_hash,
+                Job {
+                    program,
+                    public_input: vec![],
+                    exit_code: 0,
+                },
+                10,
+                1,
+                nonce,
+            )
+            .unwrap()
+        };
+        let oversized = make_job(oversized, 0);
+        for forge_ed25519 in [true, false] {
+            let mut forged = oversized.clone();
+            if let Transaction::PublishJob { signature, .. } = &mut forged {
+                if forge_ed25519 {
+                    signature.ed25519[0] ^= 1;
+                } else {
+                    signature.ml_dsa_65[0] ^= 1;
+                }
+            }
+            let error = submit_transaction(State(node.clone()), Json(forged))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert!(error.message.contains("signature"));
+        }
+        let oversized_program = match &oversized {
+            Transaction::PublishJob { payload, .. } => payload.job.program.clone(),
+            _ => unreachable!(),
+        };
+        for (chain, genesis, expected) in [
+            (Hash([0; 32]), genesis_hash, "different chain"),
+            (chain_id, Hash([0; 32]), "different genesis"),
+        ] {
+            let job = Transaction::signed_job(
+                &owner,
+                chain,
+                genesis,
+                Job {
+                    program: oversized_program.clone(),
+                    public_input: vec![],
+                    exit_code: 0,
+                },
+                20,
+                1,
+                0,
+            )
+            .unwrap();
+            let error = submit_transaction(State(node.clone()), Json(job))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert!(error.message.contains(expected));
+        }
+        for (signer, bounty, fee, expected) in [
+            (key(2), 20, 1, "insufficient balance"),
+            (owner.clone(), u64::MAX, 1, "amount overflowed"),
+            (key(2), 0, 0, "below the minimum"),
+            (owner.clone(), 9, 100, "below the minimum"),
+        ] {
+            let job = Transaction::signed_job(
+                &signer,
+                chain_id,
+                genesis_hash,
+                Job {
+                    program: oversized_program.clone(),
+                    public_input: vec![],
+                    exit_code: 0,
+                },
+                bounty,
+                fee,
+                0,
+            )
+            .unwrap();
+            let error = submit_transaction(State(node.clone()), Json(job))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert!(error.message.contains(expected));
+        }
+        let error = submit_transaction(State(node.clone()), Json(oversized))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("segment bytes resource limit"));
+        assert_eq!(node.lock_transactions().unwrap().len(), 0);
+        assert_eq!(
+            node.inner
+                .metrics
+                .rejected_transactions
+                .load(Ordering::Relaxed),
+            9
+        );
+
+        let transfer =
+            Transaction::signed_transfer(&owner, chain_id, genesis_hash, address(2), 10, 1, 0)
+                .unwrap();
+        let _ = submit_transaction(State(node.clone()), Json(transfer))
+            .await
+            .unwrap();
+        let job = make_job(fixture, 1);
+        let id = job.id().unwrap();
+        assert_eq!(
+            submit_transaction(State(node.clone()), Json(job.clone()))
+                .await
+                .unwrap()
+                .0
+                .hash,
+            id
+        );
+        assert_eq!(
+            submit_transaction(State(node.clone()), Json(job))
+                .await
+                .unwrap()
+                .0
+                .hash,
+            id
+        );
+        assert_eq!(node.lock_transactions().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn job_admission_allows_zero_minimum_bounty() {
+        let (_directory, node) = work_test_node_with_minimum(2, 0);
+        let (chain_id, genesis_hash) = {
+            let chain = node.lock_chain().unwrap();
+            (chain.chain_id(), chain.genesis_hash())
+        };
+        let transaction = Transaction::signed_job(
+            &key(2),
+            chain_id,
+            genesis_hash,
+            Job {
+                program: include_bytes!("../../vm/test/fib_10.elf").to_vec(),
+                public_input: vec![],
+                exit_code: 0,
+            },
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let id = transaction.id().unwrap();
+        assert_eq!(
+            submit_transaction(State(node.clone()), Json(transaction))
+                .await
+                .unwrap()
+                .0
+                .hash,
+            id
+        );
+    }
+
+    #[tokio::test]
+    async fn job_admission_is_bounded_and_keeps_permits_after_cancellation() {
+        let (_directory, node) = work_test_node(4);
+        let mut releases = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let task_node = node.clone();
+            tasks.push(tokio::spawn(async move {
+                run_job_admission_blocking(&task_node, move || {
+                    let _ = started_tx.send(());
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                })
+                .await
+            }));
+            time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            releases.push(release_tx);
+        }
+        for task in tasks {
+            task.abort();
+        }
+        let (chain_id, genesis_hash) = {
+            let chain = node.lock_chain().unwrap();
+            (chain.chain_id(), chain.genesis_hash())
+        };
+        let job = Transaction::signed_job(
+            &key(1),
+            chain_id,
+            genesis_hash,
+            Job {
+                program: include_bytes!("../../vm/test/fib_10.elf").to_vec(),
+                public_input: vec![],
+                exit_code: 0,
+            },
+            20,
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            submit_transaction(State(node.clone()), Json(job))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            run_job_admission_blocking(&node, || Ok(()))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task_node = node.clone();
+        let work = tokio::spawn(async move {
+            run_work_blocking(&task_node, move || {
+                let _ = started_tx.send(());
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .await
+        });
+        started_rx.await.unwrap();
+        assert_eq!(
+            run_work_blocking(&node, || Ok(()))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        time::timeout(Duration::from_secs(1), run_blocking(&node, || Ok(())))
+            .await
+            .expect("jobs and work exhausted shared blocking capacity")
+            .unwrap();
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        release_tx.send(()).unwrap();
+        work.await.unwrap().unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            while node.inner.job_admission_semaphore.available_permits() != 2 {
+                task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        run_job_admission_blocking(&node, || Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn job_admission_and_work_share_reserved_blocking_capacity() {
+        for max_requests in [1, 2] {
+            let (_directory, node) = work_test_node(max_requests);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let task_node = node.clone();
+            let job = tokio::spawn(async move {
+                run_job_admission_blocking(&task_node, move || {
+                    let _ = started_tx.send(());
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                })
+                .await
+            });
+            started_rx.await.unwrap();
+            assert_eq!(
+                run_work_blocking(&node, || Ok(()))
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            time::timeout(Duration::from_secs(1), run_blocking(&node, || Ok(())))
+                .await
+                .unwrap()
+                .unwrap();
+            release_tx.send(()).unwrap();
+            job.await.unwrap().unwrap();
+            run_work_blocking(&node, || Ok(())).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn public_work_is_bounded_and_leaves_blocking_capacity_after_cancellation() {
+        for max_requests in [1, 2, 4, 8] {
+            let (_directory, node) = work_test_node(max_requests);
+            let work_limit = max_requests.saturating_sub(1).clamp(1, 4);
+            let mut releases = Vec::new();
+            let mut tasks = Vec::new();
+            for _ in 0..work_limit {
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let task_node = node.clone();
+                tasks.push(tokio::spawn(async move {
+                    run_work_blocking(&task_node, move || {
+                        let _ = started_tx.send(());
+                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                        Ok(())
+                    })
+                    .await
+                }));
+                time::timeout(Duration::from_secs(5), started_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                releases.push(release_tx);
+            }
+            for task in tasks {
+                task.abort();
+            }
+            let error = submit_work(
+                State(node.clone()),
+                Json(SubmitWorkRequest {
+                    job_id: Hash([0; 32]),
+                    public_output: vec![],
+                    proof: vec![],
+                    miner: hex::encode(address(2).0),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+            time::timeout(Duration::from_secs(1), run_blocking(&node, || Ok(())))
+                .await
+                .expect("public work exhausted shared blocking capacity")
+                .unwrap();
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            time::timeout(Duration::from_secs(5), async {
+                while node.inner.public_expensive_semaphore.available_permits() != work_limit {
+                    task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            run_work_blocking(&node, || Ok(())).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn public_work_timeout_keeps_permit_until_blocking_operation_finishes() {
+        let (_directory, node) = work_test_node(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task_node = node.clone();
+        let timed = tokio::spawn(async move {
+            time::timeout(
+                Duration::from_millis(100),
+                run_work_blocking(&task_node, move || {
+                    let _ = started_tx.send(());
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                }),
+            )
+            .await
+        });
+        started_rx.await.unwrap();
+        assert!(timed.await.unwrap().is_err());
+        assert_eq!(
+            run_work_blocking(&node, || Ok(()))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        release_tx.send(()).unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            while node.inner.public_expensive_semaphore.available_permits() != 1 {
+                task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        run_work_blocking(&node, || Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_work_waiting_for_blocking_capacity_releases_its_permit() {
+        let (_directory, node) = work_test_node(1);
+        let shared = node
+            .inner
+            .blocking_semaphore
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let task_node = node.clone();
+        let waiting = tokio::spawn(async move { run_work_blocking(&task_node, || Ok(())).await });
+        time::timeout(Duration::from_secs(5), async {
+            while node.inner.public_expensive_semaphore.available_permits() != 0 {
+                task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        waiting.abort();
+        let _ = waiting.await;
+        drop(shared);
+        run_work_blocking(&node, || Ok(())).await.unwrap();
+    }
+
+    #[test]
+    fn forwarded_client_uses_only_validated_trusted_proxy_chain() {
+        let edge: IpAddr = "192.0.2.1".parse().unwrap();
+        let proxy: IpAddr = "192.0.2.2".parse().unwrap();
+        let client: IpAddr = "203.0.113.5".parse().unwrap();
+        let spoof: IpAddr = "198.51.100.7".parse().unwrap();
+        let trusted = [edge, proxy];
+        let mut headers = HeaderMap::new();
+        assert_eq!(resolve_client_ip(edge, &headers, &trusted).unwrap(), edge);
+        headers.append(
+            "x-forwarded-for",
+            "198.51.100.7, 203.0.113.5".parse().unwrap(),
+        );
+        headers.append("x-forwarded-for", "192.0.2.2".parse().unwrap());
+        assert_eq!(resolve_client_ip(edge, &headers, &trusted).unwrap(), client);
+        assert_eq!(resolve_client_ip(proxy, &headers, &[]).unwrap(), proxy);
+        assert_eq!(resolve_client_ip(spoof, &headers, &trusted).unwrap(), spoof);
+
+        headers.clear();
+        headers.append("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        headers.append("x-forwarded-for", "192.0.2.2".parse().unwrap());
+        assert_eq!(resolve_client_ip(edge, &headers, &trusted).unwrap(), edge);
+
+        headers.clear();
+        headers.append("x-forwarded-for", "2001:db8::1, 192.0.2.2".parse().unwrap());
+        assert_eq!(
+            resolve_client_ip(edge, &headers, &trusted).unwrap(),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+
+        for malformed in ["", "203.0.113.5,", "not-an-ip", "[::1]", "1.2.3.4:80"] {
+            headers.clear();
+            headers.append("x-forwarded-for", malformed.parse().unwrap());
+            headers.append("x-forwarded-for", "203.0.113.5".parse().unwrap());
+            assert_eq!(
+                resolve_client_ip(edge, &headers, &trusted)
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(resolve_client_ip(spoof, &headers, &trusted).unwrap(), spoof);
+        }
+        headers.clear();
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert_eq!(
+            resolve_client_ip(edge, &headers, &trusted)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(resolve_client_ip(spoof, &headers, &trusted).unwrap(), spoof);
+    }
+
+    #[test]
+    fn trusted_proxy_cannot_bypass_rate_limit_with_spoofed_prefix() {
+        let (_directory, mut node) = work_test_node(1);
+        let edge: IpAddr = "192.0.2.1".parse().unwrap();
+        let inner = Arc::get_mut(&mut node.inner).unwrap();
+        inner.rpc_rate_limit_per_minute = 1;
+        inner.trusted_proxy_ips = vec![edge];
+        let peer = SocketAddr::new(edge, 1234);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.1, 203.0.113.5".parse().unwrap(),
+        );
+        assert!(node.check_rate_limit(Some(peer), &headers).is_ok());
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.2, 203.0.113.5".parse().unwrap(),
+        );
+        assert_eq!(
+            node.check_rate_limit(Some(peer), &headers)
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[test]
