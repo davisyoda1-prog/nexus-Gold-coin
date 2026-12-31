@@ -32,7 +32,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: taiki-e/install-action@cargo-audit
-      - run: cargo audit
+      # Ignore only unpatchable upstream pinned-dependency advisories (stwo starknet-ff
+      # crypto-bigint and legacy-0.2.4 ark-relations/zstd-safe); fail on any other CVE.
+      - run: >
+          cargo audit
+          --ignore RUSTSEC-2026-0387
+          --ignore RUSTSEC-2025-0055
+          --ignore RUSTSEC-2026-0403
 
   check-and-clippy:
     runs-on: ubuntu-latest
