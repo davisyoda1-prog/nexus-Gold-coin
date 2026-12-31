@@ -60,6 +60,7 @@ const MAX_SYNC_BATCH_BLOCKS: u64 = 64;
 const MAX_SYNC_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_GOSSIP: usize = 16;
 const MAX_GOSSIP_QUEUE: usize = 2048;
+const MAX_GOSSIP_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 // The shared cap also limits work to the chain's four verification slots and
 // reserves blocking capacity for other RPCs.
 const MAX_CONCURRENT_PUBLIC_OPERATIONS: usize = 4;
@@ -615,6 +616,26 @@ enum GossipItem {
     Transaction(Transaction),
 }
 
+struct GossipBytePermit {
+    queued_bytes: Arc<Mutex<usize>>,
+    bytes: usize,
+}
+
+impl Drop for GossipBytePermit {
+    fn drop(&mut self) {
+        let mut total = self
+            .queued_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *total = total.saturating_sub(self.bytes);
+    }
+}
+
+struct QueuedGossipItem {
+    item: GossipItem,
+    _permit: GossipBytePermit,
+}
+
 struct NodeInner {
     chain: Mutex<Chain<NexusProofVerifier>>,
     store: Mutex<BlockStore>,
@@ -632,8 +653,9 @@ struct NodeInner {
     public_expensive_semaphore: Arc<Semaphore>,
     job_admission_semaphore: Arc<Semaphore>,
     gossip_semaphore: Arc<Semaphore>,
-    gossip_tx: mpsc::Sender<GossipItem>,
-    gossip_rx: Mutex<Option<mpsc::Receiver<GossipItem>>>,
+    gossip_queued_bytes: Arc<Mutex<usize>>,
+    gossip_tx: mpsc::Sender<QueuedGossipItem>,
+    gossip_rx: Mutex<Option<mpsc::Receiver<QueuedGossipItem>>>,
     trusted_proxy_ips: Vec<IpAddr>,
     rate_windows: Mutex<BTreeMap<IpAddr, RateWindow>>,
     last_finality_conflict: Mutex<Option<FinalityConflict>>,
@@ -714,6 +736,7 @@ impl Node {
                         .clamp(1, MAX_CONCURRENT_JOB_ADMISSIONS),
                 )),
                 gossip_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GOSSIP)),
+                gossip_queued_bytes: Arc::new(Mutex::new(0)),
                 gossip_tx,
                 gossip_rx: Mutex::new(Some(gossip_rx)),
                 trusted_proxy_ips: config.trusted_proxy_ips.clone(),
@@ -972,11 +995,34 @@ impl Node {
         Ok(true)
     }
 
+    fn try_reserve_gossip_bytes(&self, bytes: usize) -> Option<GossipBytePermit> {
+        let mut total = self.inner.gossip_queued_bytes.lock().ok()?;
+        let next = total.checked_add(bytes)?;
+        if next > MAX_GOSSIP_QUEUE_BYTES {
+            return None;
+        }
+        *total = next;
+        Some(GossipBytePermit {
+            queued_bytes: Arc::clone(&self.inner.gossip_queued_bytes),
+            bytes,
+        })
+    }
+
     fn spawn_broadcast_block(&self, block: Block) {
+        let Ok(bytes) = postcard::to_stdvec(&block).map(|encoded| encoded.len()) else {
+            return;
+        };
+        let Some(permit) = self.try_reserve_gossip_bytes(bytes) else {
+            warn!("gossip queue byte budget is full; block broadcast skipped");
+            return;
+        };
         if self
             .inner
             .gossip_tx
-            .try_send(GossipItem::Block(block))
+            .try_send(QueuedGossipItem {
+                item: GossipItem::Block(block),
+                _permit: permit,
+            })
             .is_err()
         {
             warn!("gossip queue is full; block broadcast skipped");
@@ -984,18 +1030,29 @@ impl Node {
     }
 
     fn spawn_broadcast_transaction(&self, transaction: Transaction) {
+        let Ok(bytes) = postcard::to_stdvec(&transaction).map(|encoded| encoded.len()) else {
+            return;
+        };
+        let Some(permit) = self.try_reserve_gossip_bytes(bytes) else {
+            warn!("gossip queue byte budget is full; transaction broadcast skipped");
+            return;
+        };
         if self
             .inner
             .gossip_tx
-            .try_send(GossipItem::Transaction(transaction))
+            .try_send(QueuedGossipItem {
+                item: GossipItem::Transaction(transaction),
+                _permit: permit,
+            })
             .is_err()
         {
             warn!("gossip queue is full; transaction broadcast skipped");
         }
     }
 
-    async fn run_gossip_worker(&self, mut rx: mpsc::Receiver<GossipItem>) {
-        while let Some(item) = rx.recv().await {
+    async fn run_gossip_worker(&self, mut rx: mpsc::Receiver<QueuedGossipItem>) {
+        while let Some(queued) = rx.recv().await {
+            let QueuedGossipItem { item, _permit } = queued;
             match item {
                 GossipItem::Block(block) => {
                     // Await block gossip directly inside the single worker so the bounded channel applies backpressure.
@@ -1369,7 +1426,7 @@ impl Node {
             if !valid_batch {
                 break;
             }
-            if candidate_height > local_height && next_height > batch_end {
+            if candidate_height > local_height {
                 break;
             }
         }
@@ -4601,5 +4658,15 @@ mod tests {
         let peer_tip = peer.lock_chain().unwrap().tip();
         assert_eq!(local.lock_chain().unwrap().tip(), peer_tip);
         peer_server.abort();
+    }
+
+    #[test]
+    fn gossip_queue_enforces_and_releases_byte_budget() {
+        let (_dir, node) = work_test_node(4);
+        let first = node.try_reserve_gossip_bytes(MAX_GOSSIP_QUEUE_BYTES - 1024);
+        assert!(first.is_some());
+        assert!(node.try_reserve_gossip_bytes(2048).is_none());
+        drop(first);
+        assert!(node.try_reserve_gossip_bytes(2048).is_some());
     }
 }

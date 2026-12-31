@@ -190,6 +190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(config.request_timeout_seconds))
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let expected_chain_id = Hash::digest(config.network_name.as_bytes());
