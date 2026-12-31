@@ -346,19 +346,27 @@ fn resolve_client_ip(
     if !trusted_proxies.contains(&peer) {
         return Ok(peer);
     }
-    let Some(forwarded) = headers.get("x-forwarded-for") else {
-        return Ok(peer);
-    };
-    let forwarded = forwarded
-        .to_str()
-        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
-    forwarded
-        .split(',')
-        .next()
-        .map(str::trim)
-        .ok_or_else(|| ApiError::bad_request("empty X-Forwarded-For header"))?
-        .parse()
-        .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For client address"))
+    let mut chain = Vec::new();
+    for forwarded in headers.get_all("x-forwarded-for") {
+        let forwarded = forwarded
+            .to_str()
+            .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
+        for address in forwarded.split(',') {
+            chain.push(
+                address
+                    .trim()
+                    .parse::<IpAddr>()
+                    .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For address"))?,
+            );
+        }
+    }
+    Ok(chain
+        .iter()
+        .rev()
+        .find(|address| !trusted_proxies.contains(address))
+        .or_else(|| chain.first())
+        .copied()
+        .unwrap_or(peer))
 }
 
 async fn proxy_get(state: &AppState, base_url: &str, path: &str) -> Result<Response, ApiError> {
@@ -541,6 +549,132 @@ mod tests {
         let mut bad_headers = HeaderMap::new();
         bad_headers.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
         assert!(resolve_client_ip(proxy, &bad_headers, &[proxy]).is_err());
+    }
+
+    #[test]
+    fn resolves_complete_forwarded_chain_from_the_right() {
+        let peer: IpAddr = "192.0.2.1".parse().unwrap();
+        let proxy: IpAddr = "2001:db8::1".parse().unwrap();
+        let client: IpAddr = "203.0.113.5".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            "198.51.100.1, 203.0.113.5".parse().unwrap(),
+        );
+        headers.append("x-forwarded-for", "2001:db8::1".parse().unwrap());
+        assert_eq!(
+            resolve_client_ip(peer, &headers, &[peer, proxy]).unwrap(),
+            client
+        );
+        assert_eq!(resolve_client_ip(peer, &headers, &[peer]).unwrap(), proxy);
+        assert_eq!(resolve_client_ip(peer, &headers, &[]).unwrap(), peer);
+        assert_eq!(
+            resolve_client_ip(peer, &HeaderMap::new(), &[peer]).unwrap(),
+            peer
+        );
+
+        let mut all_trusted = HeaderMap::new();
+        all_trusted.insert("x-forwarded-for", "2001:db8::1, 192.0.2.1".parse().unwrap());
+        assert_eq!(
+            resolve_client_ip(peer, &all_trusted, &[peer, proxy]).unwrap(),
+            proxy
+        );
+
+        for invalid in [
+            "",
+            "203.0.113.5,",
+            ",203.0.113.5",
+            "bad, 203.0.113.5",
+            "203.0.113.5:123",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append("x-forwarded-for", invalid.parse().unwrap());
+            assert!(
+                resolve_client_ip(peer, &headers, &[peer]).is_err(),
+                "{invalid:?}"
+            );
+            assert_eq!(resolve_client_ip(peer, &headers, &[]).unwrap(), peer);
+        }
+        let mut invalid = HeaderMap::new();
+        invalid.append("x-forwarded-for", "203.0.113.5".parse().unwrap());
+        invalid.append("x-forwarded-for", "bad".parse().unwrap());
+        assert!(resolve_client_ip(peer, &invalid, &[peer]).is_err());
+        let mut invalid = HeaderMap::new();
+        invalid.append("x-forwarded-for", HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(resolve_client_ip(peer, &invalid, &[peer]).is_err());
+    }
+
+    #[test]
+    fn proxy_trust_defaults_to_empty() {
+        let mut example: serde_json::Value =
+            serde_json::from_str(include_str!("../nexus-explorer.example.json")).unwrap();
+        assert!(serde_json::from_value::<ExplorerConfig>(example.clone())
+            .unwrap()
+            .trusted_proxy_ips
+            .is_empty());
+        example.as_object_mut().unwrap().remove("trusted_proxy_ips");
+        assert!(serde_json::from_value::<ExplorerConfig>(example)
+            .unwrap()
+            .trusted_proxy_ips
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_forwards_only_its_resolved_client_address() {
+        let faucet = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let faucet_addr = faucet.local_addr().unwrap();
+        let faucet_server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/claim",
+                post(|headers: HeaderMap| async move {
+                    headers
+                        .get("x-forwarded-for")
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                }),
+            );
+            axum::serve(faucet, app).await.unwrap();
+        });
+
+        for (trusted_proxy_ips, expected) in [
+            (vec![], "127.0.0.1"),
+            (vec!["127.0.0.1".parse().unwrap()], "203.0.113.5"),
+        ] {
+            let state = AppState {
+                node_url: "http://127.0.0.1:1".into(),
+                faucet_url: format!("http://{faucet_addr}").into(),
+                trusted_proxy_ips: trusted_proxy_ips.into(),
+                cors_allowed_origins: Arc::from([]),
+                allow_private_network: false,
+                client: Client::new(),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    build_app(state, 8, Duration::from_secs(5))
+                        .into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let response = Client::new()
+                .post(format!("http://{addr}/api/faucet/claim"))
+                .header("x-forwarded-for", "198.51.100.1, 203.0.113.5")
+                .json(&ClaimRequest {
+                    address: "ab".repeat(32),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), expected);
+            server.abort();
+        }
+        faucet_server.abort();
     }
 
     #[test]

@@ -14,6 +14,7 @@ axum.workspace = true
 clap.workspace = true
 hex.workspace = true
 nexus-chain = { path = "../chain" }
+nexus-core = { path = "../core" }
 postcard.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -31,5 +32,4 @@ tracing-subscriber.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-nexus-core = { path = "../core" }
 tempfile = "3.13"
