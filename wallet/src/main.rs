@@ -123,7 +123,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Address => {
             let wallet = EncryptedWallet::load(wallet_path)?;
-            println!("{}", hex::encode(wallet.address()?.0));
+            let signing_key = unlock(&wallet)?;
+            println!("{}", hex::encode(signing_key.address().0));
         }
         Command::Balance => {
             verify_network(&client, node, expected_chain, expected_genesis).await?;

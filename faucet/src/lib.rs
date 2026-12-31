@@ -94,16 +94,28 @@ impl FaucetLedger {
     pub fn open(path: impl AsRef<Path>, policy: FaucetPolicy) -> Result<Self, LedgerError> {
         let path = path.as_ref().to_path_buf();
         let policy = policy.validate()?;
+        let mut created_dirs = Vec::new();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                let mut cursor = parent;
+                while !cursor.as_os_str().is_empty() && !cursor.exists() {
+                    created_dirs.push(cursor.to_path_buf());
+                    let Some(next) = cursor.parent() else {
+                        break;
+                    };
+                    cursor = next;
+                }
+                if !created_dirs.is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
             }
         }
         let lock_file = acquire_ledger_lock(&path)?;
+        let existed = path.exists();
         let mut records: Vec<ClaimRecord> = Vec::new();
         let mut truncate_to = None;
         let mut file_size = 0_u64;
-        if path.exists() {
+        if path.exists() && existed {
             let metadata = fs::metadata(&path)?;
             file_size = metadata.len();
             if file_size > MAX_LEDGER_BYTES {
@@ -196,6 +208,21 @@ impl FaucetLedger {
             file_size = valid_offset;
         }
         file.seek(SeekFrom::End(0))?;
+        if !existed {
+            file.sync_all()?;
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            File::open(parent)?.sync_all()?;
+            for dir in created_dirs {
+                let dir_parent = match dir.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
+                File::open(dir_parent)?.sync_all()?;
+            }
+        }
         let mut ledger = Self {
             policy,
             records,

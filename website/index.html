@@ -75,7 +75,7 @@
               <span class="step-num">01</span>
               <div>
                 <strong>Hybrid Identity Commitment</strong>
-                <p><code>SHA-256("nexus-l1:hybrid-address:v1" || pk_ed || pk_mldsa65)</code></p>
+                <p><code>SHA-256("nexus-l1:v2" || "nexus-l1:hybrid-address:v1" || pk_ed || pk_mldsa65)</code></p>
               </div>
             </li>
             <li>
@@ -260,25 +260,29 @@
 
       <div class="tabs-shell panel">
         <div class="tablist" role="tablist" aria-label="Operator setup guides">
-          <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-tab="node">Build &amp; Node</button>
-          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="wallets">Hybrid Wallets</button>
-          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="miner">Useful-Work Miner</button>
-          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="economics">Tokenomics &amp; Consensus</button>
+          <button id="tab-node" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-node" tabindex="0" data-tab="node">Build &amp; Node</button>
+          <button id="tab-wallets" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-wallets" tabindex="-1" data-tab="wallets">Hybrid Wallets</button>
+          <button id="tab-miner" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-miner" tabindex="-1" data-tab="miner">Useful-Work Miner</button>
+          <button id="tab-economics" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-economics" tabindex="-1" data-tab="economics">Tokenomics &amp; Consensus</button>
         </div>
 
-        <div class="tab-panel is-active" data-panel="node">
-          <p class="muted">Clone <code>nexus-gold-testnet-v0.1.0</code>, replace the fail-closed owner and faucet address placeholders in your config, generate an admin token, and start the node.</p>
+        <div id="panel-node" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-node" data-panel="node">
+          <p class="muted">Clone <code>nexus-gold-testnet-v0.1.0</code>, copy the node config into <code>~/nexus-gold/nexus-node-v2.json</code>, replace the fail-closed owner and faucet address placeholders (with your newly generated v2 wallet addresses), persist an admin token, and start the node.</p>
           <div class="code-block">
             <button class="copy-btn" type="button" data-copy="cmd-node">Copy</button>
             <pre id="cmd-node"><code>git clone --branch nexus-gold-testnet-v0.1.0 https://github.com/davisyoda1-prog/nexus-Gold-coin.git
 cd nexus-Gold-coin
 cargo build --locked --release -p nexus-node -p nexus-wallet -p nexus-faucet -p nexus-explorer -p nexus-miner
-export NEXUS_NODE_ADMIN_TOKEN="$(openssl rand -hex 32)"
-./target/release/nexus-node --config ./nexus-node.json</code></pre>
+mkdir -p ~/nexus-gold
+cp node/nexus-node.example.json ~/nexus-gold/nexus-node-v2.json
+# Replace REPLACE_WITH_NEW_PQC_OWNER_ADDRESS and REPLACE_WITH_NEW_PQC_FAUCET_ADDRESS in ~/nexus-gold/nexus-node-v2.json
+(umask 077 && openssl rand -hex 32 &gt; ~/nexus-gold/admin-token)
+export NEXUS_NODE_ADMIN_TOKEN="$(cat ~/nexus-gold/admin-token)"
+./target/release/nexus-node --config ~/nexus-gold/nexus-node-v2.json</code></pre>
           </div>
         </div>
 
-        <div class="tab-panel" data-panel="wallets">
+        <div id="panel-wallets" class="tab-panel" role="tabpanel" aria-labelledby="tab-wallets" data-panel="wallets" hidden>
           <p class="muted">Create separate encrypted v2 wallets for treasury custody, faucet operation, and mining. Back up encrypted wallet JSON files offline—never share passwords or seeds.</p>
           <div class="code-block">
             <button class="copy-btn" type="button" data-copy="cmd-wallets">Copy</button>
@@ -289,17 +293,19 @@ export NEXUS_NODE_ADMIN_TOKEN="$(openssl rand -hex 32)"
           </div>
         </div>
 
-        <div class="tab-panel" data-panel="miner">
-          <p class="muted">Publish a RISC-V ELF job with a bounty and let the automated miner execute it in the Nexus zkVM, verify the Stwo proof locally, and submit a block.</p>
+        <div id="panel-miner" class="tab-panel" role="tabpanel" aria-labelledby="tab-miner" data-panel="miner" hidden>
+          <p class="muted">Every block requires one valid useful-work proof. Configure <code>~/nexus-gold/nexus-miner-v2.json</code> to point to your v2 miner wallet, publish an initial job from the funded faucet wallet, and start the miner using the same persisted admin token.</p>
           <div class="code-block">
             <button class="copy-btn" type="button" data-copy="cmd-miner">Copy</button>
-            <pre id="cmd-miner"><code>./target/release/nexus-wallet --wallet ~/.nexus-gold/faucet-wallet-v2.json publish-job --program ./vm/test/fib_10.elf --bounty 10
+            <pre id="cmd-miner"><code>cp miner/nexus-miner.example.json ~/nexus-gold/nexus-miner-v2.json
+# Set "wallet_path": "~/.nexus-gold/miner-wallet-v2.json" inside ~/nexus-gold/nexus-miner-v2.json
+./target/release/nexus-wallet --wallet ~/.nexus-gold/faucet-wallet-v2.json publish-job --program ./vm/test/fib_10.elf --bounty 10
 export NEXUS_NODE_ADMIN_TOKEN="$(cat ~/nexus-gold/admin-token)"
 ./target/release/nexus-miner --config ~/nexus-gold/nexus-miner-v2.json</code></pre>
           </div>
         </div>
 
-        <div class="tab-panel" data-panel="economics">
+        <div id="panel-economics" class="tab-panel" role="tabpanel" aria-labelledby="tab-economics" data-panel="economics" hidden>
           <div class="econ-grid">
             <div><span>Symbol / Precision</span><strong>NXG (8 decimals)</strong></div>
             <div><span>Max Supply</span><strong>21,000,000 NXG</strong></div>

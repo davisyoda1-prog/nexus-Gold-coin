@@ -1483,4 +1483,30 @@ mod tests {
             VMErrorKind::UndefinedInstruction(op)
         );
     }
+
+    #[test]
+    #[serial]
+    fn test_from_harvard_preserves_unaligned_public_input_length() {
+        let elf_file = read_testing_elf_from_path!("/test/fib_10.elf");
+        let public_input = [0x11_u8, 0x22, 0x33];
+        let mut harvard = HarvardEmulator::from_elf(&elf_file, &public_input, &[]);
+        assert_eq!(
+            harvard.execute(false).unwrap_err().source,
+            VMErrorKind::VMExited(0)
+        );
+        let linear = LinearEmulator::from_harvard(&harvard, elf_file, &[], &[]).unwrap();
+
+        let input_segment = linear
+            .memory
+            .segment_bytes(
+                linear.public_input_index,
+                linear.memory_layout.public_input_start(),
+                Some(linear.memory_layout.public_input_end()),
+            )
+            .unwrap();
+        assert_eq!(input_segment.len(), 2 * WORD_SIZE);
+        assert_eq!(&input_segment[..WORD_SIZE], &3_u32.to_le_bytes());
+        assert_eq!(&input_segment[WORD_SIZE..WORD_SIZE + 3], &public_input);
+        assert_eq!(input_segment[WORD_SIZE + 3], 0);
+    }
 }

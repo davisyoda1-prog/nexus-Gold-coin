@@ -98,6 +98,14 @@ impl ElfFile {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, VMError> {
+        Self::from_bytes_bounded(data, usize::MAX, usize::MAX)
+    }
+
+    pub fn from_bytes_bounded(
+        data: &[u8],
+        max_decoded_bytes: usize,
+        max_instructions: usize,
+    ) -> Result<Self, VMError> {
         let elf =
             ElfBytes::<LittleEndian>::minimal_parse(data).map_err(Into::<ParserError>::into)?;
 
@@ -109,7 +117,8 @@ impl ElfFile {
             .try_into()
             .map_err(|_| ParserError::InvalidEntryPointOffset)?;
 
-        let parsed_elf_data: ParsedElfData = parser::parse_segments(&elf, data)?;
+        let parsed_elf_data: ParsedElfData =
+            parser::parse_segments_bounded(&elf, data, max_decoded_bytes, max_instructions)?;
 
         Ok(ElfFile {
             instructions: parsed_elf_data.instructions,

@@ -28,21 +28,30 @@ function setText(id, value) {
   document.getElementById(id).textContent = value;
 }
 
+let networkRefreshSeq = 0;
+
 async function loadNetwork() {
+  const seq = ++networkRefreshSeq;
   const status = await api("/api/status");
+  if (seq !== networkRefreshSeq) return;
+  const blocks = await fetchBlocks(status.height);
+  if (seq !== networkRefreshSeq) return;
   setText("height", status.height.toLocaleString());
   setText("finalized", status.finalized_height.toLocaleString());
   setText("supply", formatNxg(status.total_supply));
   setText("peers", status.peers.toLocaleString());
   setText("updated", `Updated ${new Date().toLocaleTimeString()}`);
-  await loadBlocks(status.height);
+  renderBlocks(blocks);
 }
 
-async function loadBlocks(height) {
-  const body = document.getElementById("blocks");
-  body.replaceChildren();
+async function fetchBlocks(height) {
   const heights = Array.from({ length: Math.min(8, height) }, (_, index) => height - index);
-  const blocks = await Promise.all(heights.map((item) => api(`/api/blocks/${item}`)));
+  return Promise.all(heights.map((item) => api(`/api/blocks/${item}`)));
+}
+
+function renderBlocks(blocks) {
+  const body = document.getElementById("blocks");
+  const rows = [];
   for (const block of blocks) {
     const row = document.createElement("tr");
     const values = [
@@ -57,8 +66,9 @@ async function loadBlocks(height) {
       cell.textContent = value;
       row.append(cell);
     }
-    body.append(row);
+    rows.push(row);
   }
+  body.replaceChildren(...rows);
 }
 
 async function loadJobs() {

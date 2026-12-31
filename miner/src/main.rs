@@ -261,8 +261,26 @@ impl Miner {
                 "node network or genesis changed unexpectedly".into(),
             ));
         }
-        let jobs: Vec<JobSummary> =
-            get_json(&self.client, &format!("{}/v1/jobs", self.node_url)).await?;
+        let mut jobs = Vec::new();
+        let mut offset = 0usize;
+        const PAGE_LIMIT: usize = 100;
+        const MAX_DISCOVERED_JOBS: usize = 2_000;
+        while jobs.len() < MAX_DISCOVERED_JOBS {
+            let page: Vec<JobSummary> = get_json(
+                &self.client,
+                &format!(
+                    "{}/v1/jobs?offset={offset}&limit={PAGE_LIMIT}",
+                    self.node_url
+                ),
+            )
+            .await?;
+            let count = page.len();
+            jobs.extend(page);
+            if count < PAGE_LIMIT {
+                break;
+            }
+            offset += count;
+        }
         let now = Instant::now();
         self.failures.retain(|_, retry_at| *retry_at > now);
         let Some(job) = jobs
@@ -376,6 +394,45 @@ impl Miner {
     }
 }
 
+const MAX_WORKER_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_bounded_stream<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, std::io::Error> {
+    let mut output = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let mut exceeded = false;
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        if !exceeded {
+            let remaining = limit.saturating_sub(output.len());
+            if read <= remaining {
+                output.extend_from_slice(&chunk[..read]);
+            } else {
+                output.extend_from_slice(&chunk[..remaining]);
+                exceeded = true;
+            }
+        }
+    }
+    if exceeded {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("worker stream exceeded {limit} byte limit"),
+        ));
+    }
+    Ok(output)
+}
+
 async fn run_bounded_prover(
     payload: WorkerPayload,
     timeout: Duration,
@@ -383,6 +440,7 @@ async fn run_bounded_prover(
     let exe = env::current_exe()?;
     let input = serde_json::to_vec(&payload)?;
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
     let mut handle = task::spawn_blocking(move || -> Result<WorkClaim, MinerError> {
         let mut child = Command::new(exe)
@@ -391,14 +449,26 @@ async fn run_bounded_prover(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        let stdout_handle = child.stdout.take().map(|out| {
+            std::thread::spawn(move || read_bounded_stream(out, MAX_WORKER_STDOUT_BYTES))
+        });
+        let stderr_handle = child.stderr.take().map(|err| {
+            std::thread::spawn(move || read_bounded_stream(err, MAX_WORKER_STDERR_BYTES))
+        });
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&input)?;
+            let _ = stdin.write_all(&input);
         }
         let deadline = Instant::now() + timeout;
         loop {
             if worker_cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(handle) = stdout_handle {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
                 return Err(MinerError::Job(format!(
                     "job proof worker exceeded {}s budget or was cancelled",
                     timeout.as_secs()
@@ -406,14 +476,19 @@ async fn run_bounded_prover(
             }
             match child.try_wait()? {
                 Some(status) => {
-                    let mut stdout = Vec::new();
-                    if let Some(mut out) = child.stdout.take() {
-                        out.read_to_end(&mut stdout)?;
-                    }
-                    let mut stderr = Vec::new();
-                    if let Some(mut err) = child.stderr.take() {
-                        err.read_to_end(&mut stderr)?;
-                    }
+                    let stdout = match stdout_handle {
+                        Some(handle) => handle.join().map_err(|_| {
+                            MinerError::Job("worker stdout reader panicked".into())
+                        })??,
+                        None => Vec::new(),
+                    };
+                    let stderr = match stderr_handle {
+                        Some(handle) => handle
+                            .join()
+                            .map_err(|_| MinerError::Job("worker stderr reader panicked".into()))?
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
                     if !status.success() {
                         return Err(MinerError::Job(format!(
                             "proving worker failed ({status}): {}",

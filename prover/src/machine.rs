@@ -565,7 +565,7 @@ impl<C: MachineChip + Sync> Machine<C> {
         output_memory: &[PublicOutputEntry],
         max_log_size: Option<u32>,
     ) -> Result<(), VerificationError> {
-        let cap = max_log_size.unwrap_or(24);
+        let cap = max_log_size.unwrap_or(usize::BITS - 1);
         let main_log_size = all_log_sizes[0];
         if !(PreprocessedTraces::MIN_LOG_SIZE..=cap).contains(&main_log_size) {
             return Err(VerificationError::InvalidStructure(format!(

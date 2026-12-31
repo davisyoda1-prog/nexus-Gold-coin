@@ -138,12 +138,33 @@ impl EncryptedWallet {
     }
 
     pub fn address(&self) -> Result<Address, WalletError> {
+        if self.version != WALLET_VERSION {
+            return Err(WalletError::UnsupportedVersion(self.version));
+        }
+        let _ = decode_array::<SALT_LENGTH>("salt", &self.salt)?;
+        let _ = decode_array::<NONCE_LENGTH>("nonce", &self.nonce)?;
+        let ciphertext = hex::decode(&self.ciphertext)
+            .map_err(|error| WalletError::InvalidFile(format!("invalid ciphertext: {error}")))?;
+        if ciphertext.is_empty() {
+            return Err(WalletError::InvalidFile("empty ciphertext".into()));
+        }
+        let ml_dsa_65 = hex::decode(&self.ml_dsa_65_public_key).map_err(|error| {
+            WalletError::InvalidFile(format!("invalid ML-DSA-65 public key: {error}"))
+        })?;
+        if ml_dsa_65.len() != nexus_chain::ML_DSA_65_PUBLIC_KEY_BYTES {
+            return Err(WalletError::InvalidFile(format!(
+                "invalid ML-DSA-65 public key length: expected {}, got {}",
+                nexus_chain::ML_DSA_65_PUBLIC_KEY_BYTES,
+                ml_dsa_65.len()
+            )));
+        }
         let public_key = nexus_chain::HybridPublicKey {
             ed25519: decode_array::<32>("Ed25519 public key", &self.ed25519_public_key)?,
-            ml_dsa_65: hex::decode(&self.ml_dsa_65_public_key).map_err(|error| {
-                WalletError::InvalidFile(format!("invalid ML-DSA-65 public key: {error}"))
-            })?,
+            ml_dsa_65,
         };
+        public_key
+            .validate()
+            .map_err(|_| WalletError::InvalidFile("invalid hybrid public key".into()))?;
         Ok(public_key.address())
     }
 
@@ -153,12 +174,10 @@ impl EncryptedWallet {
 
     pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), WalletError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        self.write_new(path)
+        let created_dirs = ensure_parent_dirs(path)?;
+        self.write_new(path)?;
+        sync_dirs_after_create(path, &created_dirs)?;
+        Ok(())
     }
 
     pub fn change_password(
@@ -175,11 +194,7 @@ impl EncryptedWallet {
             let _ = fs::remove_file(&temporary);
             return Err(error.into());
         }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::File::open(parent)?.sync_all()?;
-            }
-        }
+        sync_parent_dir(path)?;
         Ok(())
     }
 
@@ -199,6 +214,49 @@ impl EncryptedWallet {
         }
         Ok(())
     }
+}
+
+fn ensure_parent_dirs(path: &Path) -> Result<Vec<std::path::PathBuf>, WalletError> {
+    let Some(parent) = path.parent() else {
+        return Ok(Vec::new());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = parent;
+    while !cursor.as_os_str().is_empty() && !cursor.exists() {
+        missing.push(cursor.to_path_buf());
+        let Some(next) = cursor.parent() else {
+            break;
+        };
+        cursor = next;
+    }
+    if !missing.is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    missing.reverse();
+    Ok(missing)
+}
+
+fn sync_dirs_after_create(
+    file_path: &Path,
+    created_dirs: &[std::path::PathBuf],
+) -> Result<(), WalletError> {
+    sync_parent_dir(file_path)?;
+    for dir in created_dirs.iter().rev() {
+        sync_parent_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), WalletError> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn temporary_path(path: &Path) -> Result<std::path::PathBuf, WalletError> {
@@ -403,5 +461,23 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn validates_wallet_metadata_before_returning_address() {
+        let signing_key = HybridSigningKey::from_seeds([10; 32], [74; 32]);
+        let mut tampered = EncryptedWallet::encrypt(&signing_key, "secret").unwrap();
+        tampered.ml_dsa_65_public_key = "abcd".into();
+        assert!(matches!(
+            tampered.address(),
+            Err(WalletError::InvalidFile(_))
+        ));
+
+        let mut wrong_version = EncryptedWallet::encrypt(&signing_key, "secret").unwrap();
+        wrong_version.version = 1;
+        assert!(matches!(
+            wrong_version.address(),
+            Err(WalletError::UnsupportedVersion(1))
+        ));
     }
 }

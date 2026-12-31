@@ -39,6 +39,17 @@ pub enum ParserError {
     #[error("Segment size exceeds maximum memory size")]
     SegmentSizeExceedsMemorySize,
 
+    /// Decoded memory span exceeds configured bound
+    #[error("decoded memory span ({actual_bytes} bytes) exceeds limit ({max_bytes} bytes)")]
+    MemorySpanExceedsLimit { max_bytes: usize, actual_bytes: u64 },
+
+    /// Decoded instruction count exceeds configured bound
+    #[error("decoded instructions ({actual_instructions}) exceed limit ({max_instructions})")]
+    InstructionCountExceedsLimit {
+        max_instructions: usize,
+        actual_instructions: usize,
+    },
+
     /// Invalid section address when converting from 64-bit to 32-bit
     #[error("invalid section address")]
     InvalidSectionAddress(u64),

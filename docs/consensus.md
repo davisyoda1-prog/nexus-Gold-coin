@@ -17,7 +17,7 @@ measure of verified execution cost.
 ## Hybrid transaction authorization
 
 - An address is
-  `SHA-256("nexus-l1:hybrid-address:v1" || ed25519_public_key || ml_dsa_65_public_key)`.
+  `SHA-256("nexus-l1:v2" || "nexus-l1:hybrid-address:v1" || ed25519_public_key || ml_dsa_65_public_key)`.
 - Every transfer and job publication carries both public keys, one Ed25519
   signature, and one ML-DSA-65 signature.
 - Both signatures must verify over the same domain-separated serialized

@@ -211,9 +211,12 @@ static frontend, configure `cors_allowed_origins` (for example
 `*` is rejected, and `allow_private_network: true` may be enabled for local
 loopback testing in Chromium-based browsers.
 
-Create a separate hybrid miner wallet and start useful-work automation:
+Create a separate hybrid miner wallet, publish an initial bounty-backed job from
+the funded faucet wallet (fresh genesis has no open jobs and every block requires
+one useful-work proof), and start useful-work automation:
 
 ```shell
+nexus-wallet --wallet "$HOME/.nexus-gold/faucet-wallet-v2.json" publish-job --program ./vm/test/fib_10.elf --bounty 10
 export NEXUS_NODE_ADMIN_TOKEN="$(cat "$HOME/nexus-gold/admin-token")"
 nexus-miner --config "$HOME/nexus-gold/nexus-miner.json"
 ```

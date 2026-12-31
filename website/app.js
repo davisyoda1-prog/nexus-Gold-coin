@@ -4,6 +4,8 @@ const STORAGE_KEY = "nexus_gold_explorer_endpoint";
 
 let activeEndpoint = null;
 let refreshTimer = null;
+let connectionGeneration = 0;
+let refreshGeneration = 0;
 
 function setStatus(state, text) {
   const pill = document.getElementById("connection-status");
@@ -59,8 +61,8 @@ function validateAddress(raw) {
   return cleaned.toLowerCase();
 }
 
-async function fetchJson(path, options = {}) {
-  if (!activeEndpoint) {
+async function fetchJsonFrom(endpoint, path, options = {}) {
+  if (!endpoint) {
     throw new Error("Connect an explorer gateway URL first.");
   }
   const controller = new AbortController();
@@ -70,7 +72,7 @@ async function fetchJson(path, options = {}) {
     if (options.body !== undefined && !headers["content-type"]) {
       headers["content-type"] = "application/json";
     }
-    const response = await fetch(`${activeEndpoint}${path}`, {
+    const response = await fetch(`${endpoint}${path}`, {
       ...options,
       signal: controller.signal,
       headers,
@@ -91,6 +93,10 @@ async function fetchJson(path, options = {}) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function fetchJson(path, options = {}) {
+  return fetchJsonFrom(activeEndpoint, path, options);
 }
 
 function resetTelemetry(message) {
@@ -123,9 +129,21 @@ function resetTelemetry(message) {
 }
 
 async function refreshTelemetry() {
-  if (!activeEndpoint) return;
+  const endpoint = activeEndpoint;
+  if (!endpoint) return;
+  const connGen = connectionGeneration;
+  const refGen = ++refreshGeneration;
+  const isStale = () =>
+    connGen !== connectionGeneration || refGen !== refreshGeneration || activeEndpoint !== endpoint;
   try {
-    const [status, jobs] = await Promise.all([fetchJson("/api/status"), fetchJson("/api/jobs")]);
+    const [status, jobs] = await Promise.all([
+      fetchJsonFrom(endpoint, "/api/status"),
+      fetchJsonFrom(endpoint, "/api/jobs?offset=0&limit=100"),
+    ]);
+    if (isStale()) return;
+
+    const blocks = await fetchBlocks(endpoint, status.height);
+    if (isStale()) return;
 
     setText("kpi-height", status.height.toLocaleString());
     setText("kpi-tip", `Tip: ${shortHex(status.tip)}`);
@@ -140,33 +158,38 @@ async function refreshTelemetry() {
     const supplyPct = Math.min(100, (status.total_supply / (MAX_SUPPLY_NXG * COIN)) * 100);
     document.getElementById("supply-bar").style.width = `${supplyPct.toFixed(4)}%`;
 
-    await renderBlocks(status.height);
+    renderBlocks(blocks);
     renderJobs(jobs);
 
     const now = new Date().toLocaleTimeString();
     setStatus("online", `Connected · Height ${status.height.toLocaleString()}`);
     setText("blocks-updated", `Updated ${now}`);
   } catch (error) {
+    if (connGen !== connectionGeneration) return;
     setStatus("error", error.name === "AbortError" ? "Request timed out" : `Unavailable: ${error.message}`);
     setText("blocks-updated", "Connection failed");
   }
 }
 
-async function renderBlocks(height) {
+async function fetchBlocks(endpoint, height) {
+  if (!height) return [];
+  const heights = Array.from({ length: Math.min(8, height) }, (_, index) => height - index);
+  return Promise.all(heights.map((h) => fetchJsonFrom(endpoint, `/api/blocks/${h}`)));
+}
+
+function renderBlocks(blocks) {
   const body = document.getElementById("blocks-body");
-  body.replaceChildren();
-  if (!height) {
+  if (!blocks.length) {
     const row = document.createElement("tr");
     const cell = document.createElement("td");
     cell.colSpan = 5;
     cell.className = "empty-cell";
     cell.textContent = "Genesis height 0 — waiting for the first proof-backed block.";
     row.append(cell);
-    body.append(row);
+    body.replaceChildren(row);
     return;
   }
-  const heights = Array.from({ length: Math.min(8, height) }, (_, index) => height - index);
-  const blocks = await Promise.all(heights.map((h) => fetchJson(`/api/blocks/${h}`)));
+  const rows = [];
   for (const block of blocks) {
     const row = document.createElement("tr");
     const values = [
@@ -181,8 +204,9 @@ async function renderBlocks(height) {
       cell.textContent = value;
       row.append(cell);
     }
-    body.append(row);
+    rows.push(row);
   }
+  body.replaceChildren(...rows);
 }
 
 function renderJobs(jobs) {
@@ -210,6 +234,8 @@ function renderJobs(jobs) {
 
 function connectTo(rawUrl) {
   const normalized = normalizeEndpoint(rawUrl);
+  connectionGeneration += 1;
+  refreshGeneration += 1;
   activeEndpoint = normalized;
   localStorage.setItem(STORAGE_KEY, normalized);
   document.getElementById("endpoint-input").value = normalized;
@@ -220,6 +246,8 @@ function connectTo(rawUrl) {
 }
 
 function disconnect() {
+  connectionGeneration += 1;
+  refreshGeneration += 1;
   activeEndpoint = null;
   localStorage.removeItem(STORAGE_KEY);
   if (refreshTimer) {
@@ -278,16 +306,42 @@ document.getElementById("claim-form").addEventListener("submit", async (event) =
   }
 });
 
-for (const button of document.querySelectorAll(".tab-btn")) {
-  button.addEventListener("click", () => {
-    const target = button.dataset.tab;
-    for (const tab of document.querySelectorAll(".tab-btn")) {
-      const selected = tab === button;
-      tab.classList.toggle("is-active", selected);
-      tab.setAttribute("aria-selected", selected ? "true" : "false");
+const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+
+function activateTab(button, moveFocus = false) {
+  const target = button.dataset.tab;
+  for (const tab of tabButtons) {
+    const selected = tab === button;
+    tab.classList.toggle("is-active", selected);
+    tab.setAttribute("aria-selected", selected ? "true" : "false");
+    tab.setAttribute("tabindex", selected ? "0" : "-1");
+  }
+  for (const panel of document.querySelectorAll(".tab-panel")) {
+    const selected = panel.dataset.panel === target;
+    panel.classList.toggle("is-active", selected);
+    panel.hidden = !selected;
+  }
+  if (moveFocus) {
+    button.focus();
+  }
+}
+
+for (const [index, button] of tabButtons.entries()) {
+  button.addEventListener("click", () => activateTab(button, false));
+  button.addEventListener("keydown", (event) => {
+    let nextIndex = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % tabButtons.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + tabButtons.length) % tabButtons.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = tabButtons.length - 1;
     }
-    for (const panel of document.querySelectorAll(".tab-panel")) {
-      panel.classList.toggle("is-active", panel.dataset.panel === target);
+    if (nextIndex !== null) {
+      event.preventDefault();
+      activateTab(tabButtons[nextIndex], true);
     }
   });
 }

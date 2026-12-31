@@ -29,7 +29,10 @@ const WORK_DOMAIN: &[u8] = b"nexus-l1:useful-work:v2";
 pub const COIN_SYMBOL: &str = "NXG";
 pub const COIN_DECIMALS: u8 = 8;
 pub const COIN: Amount = 100_000_000;
+pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 pub const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
+pub const MAX_ELF_DECODED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ELF_INSTRUCTIONS: usize = 1_048_576;
 const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
 /// Smallest indivisible unit of the native coin.
@@ -61,6 +64,20 @@ pub struct HybridPublicKey {
 }
 
 impl HybridPublicKey {
+    pub fn validate(&self) -> Result<(), ChainError> {
+        Ed25519VerifyingKey::from_bytes(&self.ed25519).map_err(|_| ChainError::InvalidSignature)?;
+        if self.ml_dsa_65.len() != ML_DSA_65_PUBLIC_KEY_BYTES {
+            return Err(ChainError::InvalidSignature);
+        }
+        let encoded_ml_dsa: EncodedVerifyingKey<MlDsa65> = self
+            .ml_dsa_65
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChainError::InvalidSignature)?;
+        let _ = MlDsaVerifyingKey::<MlDsa65>::decode(&encoded_ml_dsa);
+        Ok(())
+    }
+
     pub fn address(&self) -> Address {
         let mut bytes =
             Vec::with_capacity(ADDRESS_DOMAIN.len() + self.ed25519.len() + self.ml_dsa_65.len());
@@ -422,7 +439,11 @@ impl UsefulWorkVerifier for NexusProofVerifier {
 
     fn validate_job(&self, job: &Job) -> Result<(), Self::Error> {
         match catch_unwind(AssertUnwindSafe(|| {
-            nexus_core::nvm::ElfFile::from_bytes(&job.program)
+            nexus_core::nvm::ElfFile::from_bytes_bounded(
+                &job.program,
+                MAX_ELF_DECODED_BYTES,
+                MAX_ELF_INSTRUCTIONS,
+            )
         })) {
             Ok(result) => {
                 result?;
@@ -441,7 +462,11 @@ impl UsefulWorkVerifier for NexusProofVerifier {
         let _permit = VERIFICATION_GATE.acquire();
         match catch_unwind(AssertUnwindSafe(|| -> Result<(), NexusProofError> {
             let proof: NexusWorkProof = postcard::from_bytes(&claim.proof)?;
-            let elf = nexus_core::nvm::ElfFile::from_bytes(&job.program)?;
+            let elf = nexus_core::nvm::ElfFile::from_bytes_bounded(
+                &job.program,
+                MAX_ELF_DECODED_BYTES,
+                MAX_ELF_INSTRUCTIONS,
+            )?;
             let view = nexus_core::nvm::try_view_from_expected(
                 &proof.memory_layout,
                 &job.public_input,
@@ -532,11 +557,11 @@ pub struct PendingJobMetadata {
 
 #[derive(Clone, Debug)]
 struct State {
-    balances: BTreeMap<Address, Amount>,
-    nonces: BTreeMap<Address, Nonce>,
-    pending_jobs: BTreeMap<Hash, PendingJob>,
-    completed_jobs: BTreeSet<Hash>,
-    confirmed_transactions: BTreeMap<Hash, Height>,
+    balances: Arc<BTreeMap<Address, Amount>>,
+    nonces: Arc<BTreeMap<Address, Nonce>>,
+    pending_jobs: Arc<BTreeMap<Hash, Arc<PendingJob>>>,
+    completed_jobs: Arc<BTreeSet<Hash>>,
+    confirmed_transactions: Arc<BTreeMap<Hash, Height>>,
     total_supply: Amount,
 }
 
@@ -574,11 +599,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         }
         let genesis_hash = hash_serialized(&genesis)?;
         let state = State {
-            balances: genesis.allocations.clone(),
-            nonces: BTreeMap::new(),
-            pending_jobs: BTreeMap::new(),
-            completed_jobs: BTreeSet::new(),
-            confirmed_transactions: BTreeMap::new(),
+            balances: Arc::new(genesis.allocations.clone()),
+            nonces: Arc::new(BTreeMap::new()),
+            pending_jobs: Arc::new(BTreeMap::new()),
+            completed_jobs: Arc::new(BTreeSet::new()),
+            confirmed_transactions: Arc::new(BTreeMap::new()),
             total_supply,
         };
         Ok(Self {
@@ -773,9 +798,6 @@ impl<V: UsefulWorkVerifier> Chain<V> {
                 if payload.job.program.is_empty() {
                     return Err(ChainError::EmptyProgram);
                 }
-                self.verifier
-                    .validate_job(&payload.job)
-                    .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
                 if payload.bounty < self.genesis.config.minimum_job_bounty {
                     return Err(ChainError::BountyTooSmall {
                         minimum: self.genesis.config.minimum_job_bounty,
@@ -793,6 +815,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
                 available,
                 required,
             });
+        }
+        if let Transaction::PublishJob { payload, .. } = transaction {
+            self.verifier
+                .validate_job(&payload.job)
+                .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
         }
         Ok(())
     }
@@ -840,13 +867,22 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         now: Option<u64>,
     ) -> Result<Hash, ChainError> {
         self.validate_header(&block, now)?;
+        if block.work.len() != 1 {
+            return Err(ChainError::InvalidWorkCount(block.work.len()));
+        }
         let mut next = self.state.clone();
         let mut fees = 0_u64;
+        if !block.transactions.is_empty() {
+            let confirmed = Arc::make_mut(&mut next.confirmed_transactions);
+            for transaction in &block.transactions {
+                let tx_id = transaction.id()?;
+                confirmed.insert(tx_id, block.height);
+            }
+        }
         for transaction in &block.transactions {
             fees = fees
                 .checked_add(transaction.fee())
                 .ok_or(ChainError::AmountOverflow)?;
-            let tx_id = transaction.id()?;
             apply_transaction(
                 &self.genesis.config,
                 self.genesis_hash,
@@ -855,24 +891,16 @@ impl<V: UsefulWorkVerifier> Chain<V> {
                 transaction,
                 verify_proofs,
             )?;
-            next.confirmed_transactions.insert(tx_id, block.height);
         }
-        let available_jobs: BTreeSet<Hash> = next.pending_jobs.keys().copied().collect();
 
-        if block.work.len() != 1 {
-            return Err(ChainError::InvalidWorkCount(block.work.len()));
-        }
         let mut claimed_in_block = BTreeSet::new();
         let mut bounties = 0_u64;
         for claim in &block.work {
-            if !available_jobs.contains(&claim.job_id)
-                || !claimed_in_block.insert(claim.job_id)
-                || next.completed_jobs.contains(&claim.job_id)
+            if !claimed_in_block.insert(claim.job_id) || next.completed_jobs.contains(&claim.job_id)
             {
                 return Err(ChainError::JobUnavailable(claim.job_id));
             }
-            let pending = next
-                .pending_jobs
+            let pending = Arc::make_mut(&mut next.pending_jobs)
                 .remove(&claim.job_id)
                 .ok_or(ChainError::JobUnavailable(claim.job_id))?;
             if verify_proofs {
@@ -887,7 +915,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
                     .verify(&pending.job, claim, context)
                     .map_err(|error| ChainError::InvalidUsefulWork(error.to_string()))?;
             }
-            next.completed_jobs.insert(claim.job_id);
+            Arc::make_mut(&mut next.completed_jobs).insert(claim.job_id);
             bounties = bounties
                 .checked_add(pending.bounty)
                 .ok_or(ChainError::AmountOverflow)?;
@@ -1071,11 +1099,6 @@ fn apply_transaction<V: UsefulWorkVerifier>(
             if payload.job.program.is_empty() {
                 return Err(ChainError::EmptyProgram);
             }
-            if verify_jobs {
-                verifier
-                    .validate_job(&payload.job)
-                    .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
-            }
             if payload.bounty < config.minimum_job_bounty {
                 return Err(ChainError::BountyTooSmall {
                     minimum: config.minimum_job_bounty,
@@ -1087,18 +1110,23 @@ fn apply_transaction<V: UsefulWorkVerifier>(
                 .checked_add(payload.fee)
                 .ok_or(ChainError::AmountOverflow)?;
             debit(state, sender, debit_amount)?;
+            if verify_jobs {
+                verifier
+                    .validate_job(&payload.job)
+                    .map_err(|error| ChainError::InvalidJobProgram(error.to_string()))?;
+            }
             let job_id = transaction.id()?;
-            state.pending_jobs.insert(
+            Arc::make_mut(&mut state.pending_jobs).insert(
                 job_id,
-                PendingJob {
+                Arc::new(PendingJob {
                     owner: payload.sender,
                     job: payload.job.clone(),
                     bounty: payload.bounty,
-                },
+                }),
             );
         }
     }
-    state.nonces.insert(
+    Arc::make_mut(&mut state.nonces).insert(
         sender,
         expected_nonce
             .checked_add(1)
@@ -1115,13 +1143,13 @@ fn debit(state: &mut State, address: Address, amount: Amount) -> Result<(), Chai
             required: amount,
         });
     }
-    state.balances.insert(address, balance - amount);
+    Arc::make_mut(&mut state.balances).insert(address, balance - amount);
     Ok(())
 }
 
 fn credit(state: &mut State, address: Address, amount: Amount) -> Result<(), ChainError> {
     let balance = state.balances.get(&address).copied().unwrap_or(0);
-    state.balances.insert(
+    Arc::make_mut(&mut state.balances).insert(
         address,
         balance
             .checked_add(amount)
@@ -1777,5 +1805,50 @@ mod tests {
             .validate_candidate(current_blocks, 64)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn checks_bounty_and_balance_before_parsing_job_elf() {
+        let owner = key(11);
+        let unfunded = key(12);
+        let chain = Chain::new(genesis(Address::from(&owner)), NexusProofVerifier).unwrap();
+
+        let small_bounty = Transaction::signed_job(
+            &owner,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            Job {
+                program: b"not-an-elf".to_vec(),
+                public_input: vec![],
+                exit_code: 0,
+            },
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.validate_transaction(&small_bounty),
+            Err(ChainError::BountyTooSmall { .. })
+        ));
+
+        let no_funds = Transaction::signed_job(
+            &unfunded,
+            chain.chain_id(),
+            chain.genesis_hash(),
+            Job {
+                program: b"not-an-elf".to_vec(),
+                public_input: vec![],
+                exit_code: 0,
+            },
+            10,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.validate_transaction(&no_funds),
+            Err(ChainError::InsufficientBalance { .. })
+        ));
     }
 }

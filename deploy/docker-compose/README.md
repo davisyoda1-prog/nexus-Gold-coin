@@ -34,10 +34,12 @@ For a public VPS, `deploy/Caddyfile` is an optional Caddy reverse proxy for
 the first node. Set `NEXUS_PUBLIC_HOST` in Caddy's service environment to a
 DNS name pointing to the VPS, then configure Caddy to load that file. Open
 ports 80 and 443 for automatic certificate issuance and HTTPS. It requires
-TLS 1.3 and denies `/metrics`, `/v1/mine`, and `/v1/peers`; use those
-endpoints only from the host via `127.0.0.1:8080`. Keep the Compose host
-ports bound to loopback and restrict direct access with firewall rules.
-The other two nodes remain local unless separately configured.
+TLS 1.3, overwrites `X-Forwarded-For` with `{remote_host}` to prevent client
+rate-limit spoofing, sets defensive response headers, and denies `/metrics`,
+`/v1/mine`, and `/v1/peers`; use those endpoints only from the host via
+`127.0.0.1:8080`. Keep the Compose host ports bound to loopback and restrict
+direct access with firewall rules. The other two nodes remain local unless
+separately configured.
 
 The node sees the proxy as its client unless its trusted proxies are explicitly
 configured. Do not trust forwarded client IPs from arbitrary hosts. Keep admin

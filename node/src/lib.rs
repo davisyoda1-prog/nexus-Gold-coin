@@ -31,7 +31,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tokio::{net::TcpListener, sync::Semaphore, task, time};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, Semaphore},
+    task, time,
+};
 use tower::{limit::GlobalConcurrencyLimitLayer, ServiceBuilder};
 use tower_http::timeout::TimeoutLayer;
 use tracing::{info, warn};
@@ -43,15 +47,20 @@ const MAX_BLOCK_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSACTION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATUS_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_ANNOUNCE_RESPONSE_BYTES: usize = 1024;
 const MAX_ADMIN_BYTES: usize = 4 * 1024;
 const MAX_MEMPOOL_ITEMS: usize = 2_000;
 const MAX_TRANSACTION_POOL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORK_POOL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEMPOOL_RESPONSE_ITEMS: usize = 200;
 const MAX_MEMPOOL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JOBS_PAGE_LIMIT: usize = 200;
+const MAX_JOBS_RESPONSE_BYTES: usize = 1_500_000;
 const MAX_SYNC_BATCH_BLOCKS: u64 = 64;
 const MAX_SYNC_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_GOSSIP: usize = 16;
+const MAX_GOSSIP_QUEUE: usize = 2048;
+const MAX_CONCURRENT_WORK_VERIFICATIONS: usize = 4;
 const MAX_PEERS: usize = 256;
 const MAX_RATE_CLIENTS: usize = 10_000;
 const MAX_FUTURE_BLOCK_SECONDS: u64 = 2 * 60 * 60;
@@ -162,15 +171,38 @@ struct BlockStore {
 
 impl BlockStore {
     fn open(data_dir: &Path) -> Result<Self, NodeError> {
-        fs::create_dir_all(data_dir)?;
+        let mut created_dirs = Vec::new();
+        let mut cursor = data_dir;
+        while !cursor.as_os_str().is_empty() && !cursor.exists() {
+            created_dirs.push(cursor.to_path_buf());
+            let Some(next) = cursor.parent() else {
+                break;
+            };
+            cursor = next;
+        }
+        if !created_dirs.is_empty() {
+            fs::create_dir_all(data_dir)?;
+        }
         let lock_file = acquire_directory_lock(data_dir)?;
         let path = data_dir.join(BLOCK_LOG_FILE);
+        let existed = path.exists();
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(&path)?;
+        if !existed {
+            file.sync_all()?;
+            File::open(data_dir)?.sync_all()?;
+            for dir in created_dirs {
+                let parent = match dir.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
+                File::open(parent)?.sync_all()?;
+            }
+        }
         Ok(Self {
             file,
             path,
@@ -341,6 +373,17 @@ struct Metrics {
     rejected_work: AtomicU64,
     authentication_failures: AtomicU64,
     rate_limited_requests: AtomicU64,
+    fork_rejected_finality: AtomicU64,
+    gossip_announcements_sent: AtomicU64,
+    gossip_blocks_skipped: AtomicU64,
+}
+
+#[derive(Clone, Debug)]
+struct FinalityConflict {
+    peer: String,
+    peer_height: u64,
+    local_height: u64,
+    finalized_height: u64,
 }
 
 struct RateWindow {
@@ -448,11 +491,14 @@ impl TransactionPool {
                 let Ok(cost) = transaction_cost(&tx) else {
                     continue;
                 };
+                let Ok(debit) = effective_transaction_debit(&tx) else {
+                    continue;
+                };
                 if available < cost {
                     continue;
                 }
                 if let Some(next_nonce) = expected_nonce.checked_add(1) {
-                    available -= cost;
+                    available -= debit;
                     expected_nonce = next_nonce;
                     keep.insert(id);
                 }
@@ -544,6 +590,11 @@ impl WorkPool {
     }
 }
 
+enum GossipItem {
+    Block(Block),
+    Transaction(Transaction),
+}
+
 struct NodeInner {
     chain: Mutex<Chain<NexusProofVerifier>>,
     store: Mutex<BlockStore>,
@@ -557,8 +608,13 @@ struct NodeInner {
     rpc_timeout: Duration,
     rpc_max_concurrent_requests: usize,
     blocking_semaphore: Arc<Semaphore>,
+    work_semaphore: Arc<Semaphore>,
+    gossip_semaphore: Arc<Semaphore>,
+    gossip_tx: mpsc::Sender<GossipItem>,
+    gossip_rx: Mutex<Option<mpsc::Receiver<GossipItem>>>,
     trusted_proxy_ips: Vec<IpAddr>,
     rate_windows: Mutex<BTreeMap<IpAddr, RateWindow>>,
+    last_finality_conflict: Mutex<Option<FinalityConflict>>,
     metrics: Metrics,
 }
 
@@ -603,6 +659,10 @@ impl Node {
             .timeout(Duration::from_secs(config.rpc_timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let (gossip_tx, gossip_rx) = mpsc::channel(MAX_GOSSIP_QUEUE);
+        let work_permits = config
+            .rpc_max_concurrent_requests
+            .clamp(1, MAX_CONCURRENT_WORK_VERIFICATIONS);
         Ok(Self {
             inner: Arc::new(NodeInner {
                 chain: Mutex::new(chain),
@@ -617,8 +677,13 @@ impl Node {
                 rpc_timeout: Duration::from_secs(config.rpc_timeout_seconds),
                 rpc_max_concurrent_requests: config.rpc_max_concurrent_requests,
                 blocking_semaphore: Arc::new(Semaphore::new(config.rpc_max_concurrent_requests)),
+                work_semaphore: Arc::new(Semaphore::new(work_permits)),
+                gossip_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GOSSIP)),
+                gossip_tx,
+                gossip_rx: Mutex::new(Some(gossip_rx)),
                 trusted_proxy_ips: config.trusted_proxy_ips.clone(),
                 rate_windows: Mutex::new(BTreeMap::new()),
+                last_finality_conflict: Mutex::new(None),
                 metrics: Metrics::default(),
             }),
         })
@@ -626,9 +691,14 @@ impl Node {
 
     pub fn router(&self) -> Router {
         let rate_limited = Router::new()
+            .route("/v1/blocks/{height}", get(block_at))
             .route(
                 "/v1/blocks",
                 post(submit_block).layer(DefaultBodyLimit::max(MAX_BLOCK_BYTES)),
+            )
+            .route(
+                "/v1/blocks/announce",
+                post(announce_block).layer(DefaultBodyLimit::max(MAX_ADMIN_BYTES)),
             )
             .route(
                 "/v1/transactions",
@@ -661,7 +731,6 @@ impl Node {
             .route("/v1/accounts/{address}", get(account))
             .route("/v1/accounts/{address}/pending", get(account_pending))
             .route("/v1/transactions/{id}/status", get(transaction_status))
-            .route("/v1/blocks/{height}", get(block_at))
             .route("/v1/explorer/blocks/{height}", get(block_summary))
             .route("/v1/jobs", get(pending_jobs))
             .route("/v1/jobs/{id}", get(pending_job))
@@ -795,41 +864,32 @@ impl Node {
         Ok(hash)
     }
 
-    fn accept_branch_suffix(
+    fn accept_validated_branch(
         &self,
         expected_local_tip: Hash,
         common_height: u64,
+        candidate: Chain<NexusProofVerifier>,
         suffix: Vec<Block>,
         expected_tip: Hash,
     ) -> Result<bool, NodeError> {
-        for block in &suffix {
-            validate_future_timestamp(block.timestamp)?;
-            validate_block_wire_size(block)?;
-        }
-        let snapshot = {
-            let chain = self.lock_chain()?;
-            if chain.tip() != expected_local_tip {
-                return Ok(false);
-            }
-            chain.clone()
-        };
-        let Some(candidate) = snapshot.validate_candidate_suffix(
-            common_height,
-            suffix.clone(),
-            snapshot.max_reorg_depth(),
-        )?
-        else {
+        let mut chain = self.lock_chain()?;
+        if chain.tip() != expected_local_tip {
             return Ok(false);
-        };
+        }
+        let reorg_depth = chain.height().saturating_sub(common_height);
+        if reorg_depth > chain.max_reorg_depth() {
+            return Err(NodeError::Chain(ChainError::ReorgTooDeep {
+                maximum: chain.max_reorg_depth(),
+                actual: reorg_depth,
+            }));
+        }
+        if candidate.height() <= chain.height() {
+            return Ok(false);
+        }
         if candidate.tip() != expected_tip {
             return Err(NodeError::InvalidPeerChain(
                 "candidate tip does not match advertised tip".into(),
             ));
-        }
-
-        let mut chain = self.lock_chain()?;
-        if chain.tip() != expected_local_tip {
-            return Ok(false);
         }
         let displaced = chain
             .blocks()
@@ -877,25 +937,161 @@ impl Node {
     }
 
     fn spawn_broadcast_block(&self, block: Block) {
-        let node = self.clone();
-        tokio::spawn(async move {
-            node.broadcast_block(&block).await;
-        });
+        if self
+            .inner
+            .gossip_tx
+            .try_send(GossipItem::Block(block))
+            .is_err()
+        {
+            warn!("gossip queue is full; block broadcast skipped");
+        }
     }
 
     fn spawn_broadcast_transaction(&self, transaction: Transaction) {
-        let node = self.clone();
-        tokio::spawn(async move {
-            node.broadcast_transaction(&transaction).await;
-        });
+        if self
+            .inner
+            .gossip_tx
+            .try_send(GossipItem::Transaction(transaction))
+            .is_err()
+        {
+            warn!("gossip queue is full; transaction broadcast skipped");
+        }
+    }
+
+    async fn run_gossip_worker(&self, mut rx: mpsc::Receiver<GossipItem>) {
+        while let Some(item) = rx.recv().await {
+            match item {
+                GossipItem::Block(block) => {
+                    let node = self.clone();
+                    tokio::spawn(async move {
+                        node.broadcast_block(&block).await;
+                    });
+                }
+                GossipItem::Transaction(transaction) => {
+                    // Process transaction gossip in admission order so same-sender nonces arrive in sequence.
+                    self.broadcast_transaction(&transaction).await;
+                }
+            }
+        }
     }
 
     async fn broadcast_block(&self, block: &Block) {
-        let Ok(payload) = serde_json::to_vec(block) else {
+        let Ok(block_hash) = block.hash() else {
             return;
         };
-        self.broadcast_json_bytes("/v1/blocks", Bytes::from(payload), true)
-            .await;
+        let (chain_id, genesis_hash) = match self.lock_chain() {
+            Ok(chain) => (chain.chain_id(), chain.genesis_hash()),
+            Err(_) => return,
+        };
+        let announcement = BlockAnnouncement {
+            chain_id,
+            genesis_hash,
+            height: block.height,
+            hash: block_hash,
+            parent: block.parent,
+        };
+        let Ok(announce_payload) = serde_json::to_vec(&announcement) else {
+            return;
+        };
+        let Ok(block_payload) = serde_json::to_vec(block) else {
+            return;
+        };
+        let announce_bytes = Bytes::from(announce_payload);
+        let block_bytes = Bytes::from(block_payload);
+
+        let peers = match self.inner.peers.read() {
+            Ok(peers) => peers.clone(),
+            Err(_) => {
+                warn!("peer lock poisoned; payload was not broadcast");
+                return;
+            }
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for peer in peers {
+            if peer == self.inner.public_url {
+                continue;
+            }
+            let node = self.clone();
+            let announce_body = announce_bytes.clone();
+            let block_body = block_bytes.clone();
+            set.spawn(async move {
+                let Ok(_permit) = node.inner.gossip_semaphore.clone().acquire_owned().await else {
+                    return;
+                };
+                node.gossip_block_to_peer(&peer, announce_body, block_body)
+                    .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    async fn gossip_block_to_peer(&self, peer: &str, announce_body: Bytes, block_body: Bytes) {
+        self.inner
+            .metrics
+            .gossip_announcements_sent
+            .fetch_add(1, Ordering::Relaxed);
+        let announce_url = format!("{peer}/v1/blocks/announce");
+        let send_full = match self
+            .inner
+            .client
+            .post(&announce_url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(announce_body)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                match read_bounded_json::<BlockAnnounceResponse>(
+                    response,
+                    MAX_ANNOUNCE_RESPONSE_BYTES,
+                )
+                .await
+                {
+                    Ok(reply) if !reply.needed => {
+                        self.inner
+                            .metrics
+                            .gossip_blocks_skipped
+                            .fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                    _ => true,
+                }
+            }
+            // Fall back to /v1/blocks for older peers that do not implement /v1/blocks/announce.
+            Ok(response)
+                if response.status() == StatusCode::NOT_FOUND
+                    || response.status() == StatusCode::METHOD_NOT_ALLOWED =>
+            {
+                true
+            }
+            Ok(response) => {
+                warn!(
+                    %peer,
+                    status = %response.status(),
+                    "peer rejected block announcement"
+                );
+                false
+            }
+            Err(error) => {
+                warn!(%peer, %error, "failed to announce block");
+                return;
+            }
+        };
+        if !send_full {
+            return;
+        }
+        let block_url = format!("{peer}/v1/blocks");
+        if let Err(error) = self
+            .inner
+            .client
+            .post(&block_url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(block_body)
+            .send()
+            .await
+        {
+            warn!(%peer, %error, "failed to broadcast block");
+        }
     }
 
     async fn broadcast_transaction(&self, transaction: &Transaction) {
@@ -921,13 +1117,14 @@ impl Node {
             if peer == self.inner.public_url {
                 continue;
             }
-            while set.len() >= MAX_CONCURRENT_GOSSIP {
-                let _ = set.join_next().await;
-            }
+            let semaphore = Arc::clone(&self.inner.gossip_semaphore);
             let client = self.inner.client.clone();
             let body = payload.clone();
             let url = format!("{peer}{path}");
             set.spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    return;
+                };
                 let result = client
                     .post(&url)
                     .header(CONTENT_TYPE, "application/json")
@@ -953,134 +1150,160 @@ impl Node {
             if peer == self.inner.public_url {
                 continue;
             }
-            let Ok(response) = self
-                .inner
-                .client
-                .get(format!("{peer}/v1/status"))
-                .send()
-                .await
-            else {
-                continue;
-            };
-            let Ok(remote) =
-                read_bounded_json::<StatusResponse>(response, MAX_STATUS_RESPONSE_BYTES).await
-            else {
-                continue;
-            };
-            let (local_height, local_tip, local_chain_id, local_genesis, max_reorg) =
-                match self.lock_chain() {
-                    Ok(chain) => (
-                        chain.height(),
-                        chain.tip(),
-                        chain.chain_id(),
-                        chain.genesis_hash(),
-                        chain.max_reorg_depth(),
-                    ),
-                    Err(_) => return,
-                };
-            if remote.chain_id != local_chain_id || remote.genesis_hash != local_genesis {
-                warn!(%peer, "peer has a different genesis");
-                continue;
+            self.sync_from_peer(&peer).await;
+        }
+    }
+
+    async fn fetch_remote_block_hash(&self, peer: &str, height: u64) -> Option<Hash> {
+        #[derive(Deserialize)]
+        struct SummaryHash {
+            hash: Hash,
+        }
+        if let Ok(response) = self
+            .inner
+            .client
+            .get(format!("{peer}/v1/explorer/blocks/{height}"))
+            .send()
+            .await
+        {
+            if response.status().is_success() {
+                if let Ok(summary) =
+                    read_bounded_json::<SummaryHash>(response, MAX_BLOCK_JSON_BYTES).await
+                {
+                    return Some(summary.hash);
+                }
             }
-            if local_height >= remote.height {
-                continue;
+        }
+        let response = self
+            .inner
+            .client
+            .get(format!("{peer}/v1/blocks/{height}"))
+            .send()
+            .await
+            .ok()?;
+        let block = read_bounded_json::<Block>(response, MAX_BLOCK_JSON_BYTES)
+            .await
+            .ok()?;
+        block.hash().ok()
+    }
+
+    async fn sync_from_peer(&self, peer: &str) {
+        let Ok(response) = self
+            .inner
+            .client
+            .get(format!("{peer}/v1/status"))
+            .send()
+            .await
+        else {
+            return;
+        };
+        let Ok(remote) =
+            read_bounded_json::<StatusResponse>(response, MAX_STATUS_RESPONSE_BYTES).await
+        else {
+            return;
+        };
+        let (local_height, local_tip, local_chain_id, local_genesis, max_reorg) =
+            match self.lock_chain() {
+                Ok(chain) => (
+                    chain.height(),
+                    chain.tip(),
+                    chain.chain_id(),
+                    chain.genesis_hash(),
+                    chain.max_reorg_depth(),
+                ),
+                Err(_) => return,
+            };
+        if remote.chain_id != local_chain_id || remote.genesis_hash != local_genesis {
+            warn!(%peer, "peer has a different genesis");
+            return;
+        }
+        if local_height >= remote.height {
+            return;
+        }
+        let min_common = local_height.saturating_sub(max_reorg);
+        let mut common_height = local_height;
+        while common_height > 0 {
+            let Some(remote_hash) = self.fetch_remote_block_hash(peer, common_height).await else {
+                return;
+            };
+            let matches_local = self
+                .lock_chain()
+                .ok()
+                .and_then(|chain| {
+                    chain
+                        .block_at(common_height)
+                        .and_then(|local| local.hash().ok())
+                        .map(|local_hash| local_hash == remote_hash)
+                })
+                .unwrap_or(false);
+            if matches_local {
+                break;
             }
-            let min_common = local_height.saturating_sub(max_reorg);
-            let mut common_height = local_height;
-            let mut cached_blocks: BTreeMap<u64, Block> = BTreeMap::new();
+            if common_height <= min_common {
+                common_height = min_common.saturating_sub(1);
+                break;
+            }
+            common_height -= 1;
+        }
+        if local_height.saturating_sub(common_height) > max_reorg {
+            self.record_finality_conflict(peer, remote.height, local_height, max_reorg);
+            return;
+        }
+        let snapshot = match self.lock_chain() {
+            Ok(chain) => chain.clone(),
+            Err(_) => return,
+        };
+        let Ok(mut candidate) = task::spawn_blocking(move || snapshot.prefix_clone(common_height))
+            .await
+            .unwrap_or(Err(ChainError::InvalidParent))
+        else {
+            return;
+        };
+        let mut suffix = Vec::new();
+        let mut valid_batch = true;
+        let mut candidate_tip = candidate.tip();
+        let mut candidate_height = candidate.height();
+        let mut next_height = common_height + 1;
+        while next_height <= remote.height {
+            let batch_end = remote
+                .height
+                .min(next_height.saturating_add(MAX_SYNC_BATCH_BLOCKS) - 1);
             let mut batch_bytes = 0usize;
-            while common_height > 0 {
+            while next_height <= batch_end {
                 let Ok(response) = self
                     .inner
                     .client
-                    .get(format!("{peer}/v1/blocks/{common_height}"))
+                    .get(format!("{peer}/v1/blocks/{next_height}"))
                     .send()
                     .await
                 else {
+                    valid_batch = false;
                     break;
                 };
-                let Ok((remote_block, bytes)) =
+                let Ok((block, bytes)) =
                     read_bounded_json_sized::<Block>(response, MAX_BLOCK_JSON_BYTES).await
                 else {
+                    valid_batch = false;
                     break;
                 };
-                let matches_local = self
-                    .lock_chain()
-                    .ok()
-                    .and_then(|chain| {
-                        chain
-                            .block_at(common_height)
-                            .map(|local| local.as_ref() == &remote_block)
-                    })
-                    .unwrap_or(false);
-                if matches_local {
-                    break;
-                }
-                batch_bytes = batch_bytes.saturating_add(bytes);
-                if batch_bytes > MAX_SYNC_BATCH_BYTES {
-                    break;
-                }
-                cached_blocks.insert(common_height, remote_block);
-                if common_height <= min_common {
-                    common_height = min_common.saturating_sub(1);
-                    break;
-                }
-                common_height -= 1;
-            }
-            if local_height.saturating_sub(common_height) > max_reorg {
-                warn!(%peer, "peer branch exceeds local max_reorg_depth");
-                continue;
-            }
-            let target_end = remote
-                .height
-                .min(common_height.saturating_add(MAX_SYNC_BATCH_BLOCKS));
-            let mut candidate = match self.lock_chain() {
-                Ok(chain) => match chain.prefix_clone(common_height) {
-                    Ok(prefix) => prefix,
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
-            };
-            let mut suffix = Vec::new();
-            let mut valid_batch = true;
-            let mut candidate_tip = candidate.tip();
-            let mut candidate_height = candidate.height();
-            for height in (common_height + 1)..=target_end {
-                let block = if let Some(cached) = cached_blocks.remove(&height) {
-                    cached
-                } else {
-                    let Ok(response) = self
-                        .inner
-                        .client
-                        .get(format!("{peer}/v1/blocks/{height}"))
-                        .send()
-                        .await
-                    else {
-                        valid_batch = false;
-                        break;
-                    };
-                    let Ok((block, bytes)) =
-                        read_bounded_json_sized::<Block>(response, MAX_BLOCK_JSON_BYTES).await
-                    else {
-                        valid_batch = false;
-                        break;
-                    };
-                    batch_bytes = batch_bytes.saturating_add(bytes);
-                    if batch_bytes > MAX_SYNC_BATCH_BYTES {
-                        break;
-                    }
-                    block
-                };
-                if validate_future_timestamp(block.timestamp).is_err()
+                if block.work.len() != 1
+                    || validate_future_timestamp(block.timestamp).is_err()
                     || validate_block_wire_size(&block).is_err()
                 {
                     valid_batch = false;
                     break;
                 }
+                batch_bytes = batch_bytes.saturating_add(bytes);
                 let verify_block = block.clone();
+                let Ok(_permit) = self.inner.work_semaphore.clone().acquire_owned().await else {
+                    valid_batch = false;
+                    break;
+                };
+                let mut staged_candidate = candidate.clone();
                 let (next_candidate, verify_ok) = match task::spawn_blocking(move || {
-                    let ok = candidate.add_block(verify_block).is_ok();
-                    (candidate, ok)
+                    let _permit = _permit;
+                    let ok = staged_candidate.add_block(verify_block).is_ok();
+                    (staged_candidate, ok)
                 })
                 .await
                 {
@@ -1098,30 +1321,72 @@ impl Node {
                 candidate_tip = candidate.tip();
                 candidate_height = candidate.height();
                 suffix.push(block);
+                next_height += 1;
+                if batch_bytes >= MAX_SYNC_BATCH_BYTES {
+                    break;
+                }
             }
-            if !valid_batch || suffix.is_empty() || candidate_height <= local_height {
-                continue;
+            if !valid_batch {
+                break;
             }
-            let expected_tip = if candidate_height == remote.height {
-                remote.tip
-            } else {
-                candidate_tip
-            };
-            let node = self.clone();
-            let Ok(_permit) = self.inner.blocking_semaphore.clone().acquire_owned().await else {
-                continue;
-            };
-            let result = task::spawn_blocking(move || {
-                let _permit = _permit;
-                node.accept_branch_suffix(local_tip, common_height, suffix, expected_tip)
-            })
-            .await;
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => warn!(%peer, %error, "failed to import peer branch"),
-                Err(error) => warn!(%peer, %error, "peer import task failed"),
+            if candidate_height > local_height && next_height > batch_end {
+                break;
             }
         }
+        if !valid_batch || suffix.is_empty() || candidate_height <= local_height {
+            return;
+        }
+        let expected_tip = if candidate_height == remote.height {
+            remote.tip
+        } else {
+            candidate_tip
+        };
+        let node = self.clone();
+        let Ok(_permit) = self.inner.blocking_semaphore.clone().acquire_owned().await else {
+            return;
+        };
+        let result = task::spawn_blocking(move || {
+            let _permit = _permit;
+            node.accept_validated_branch(local_tip, common_height, candidate, suffix, expected_tip)
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(NodeError::Chain(ChainError::ReorgTooDeep { .. }))) => {
+                self.record_finality_conflict(peer, remote.height, local_height, max_reorg);
+            }
+            Ok(Err(error)) => warn!(%peer, %error, "failed to import peer branch"),
+            Err(error) => warn!(%peer, %error, "peer import task failed"),
+        }
+    }
+
+    fn record_finality_conflict(
+        &self,
+        peer: &str,
+        peer_height: u64,
+        local_height: u64,
+        max_reorg: u64,
+    ) {
+        let finalized_height = local_height.saturating_sub(max_reorg);
+        self.inner
+            .metrics
+            .fork_rejected_finality
+            .fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut last) = self.inner.last_finality_conflict.lock() {
+            *last = Some(FinalityConflict {
+                peer: peer.to_owned(),
+                peer_height,
+                local_height,
+                finalized_height,
+            });
+        }
+        warn!(
+            %peer,
+            peer_height,
+            local_height,
+            finalized_height,
+            "peer branch rejected because common ancestor is below local finality horizon; inspect partition via /v1/status or /metrics"
+        );
     }
 
     fn lock_chain(
@@ -1171,6 +1436,14 @@ async fn rate_limit_middleware(
 pub async fn serve(config: NodeConfig) -> Result<(), NodeError> {
     let node = Node::open(&config)?;
     let listener = TcpListener::bind(config.listen).await?;
+    if let Ok(mut slot) = node.inner.gossip_rx.lock() {
+        if let Some(rx) = slot.take() {
+            let gossip_node = node.clone();
+            tokio::spawn(async move {
+                gossip_node.run_gossip_worker(rx).await;
+            });
+        }
+    }
     let sync_node = node.clone();
     let sync_interval = config.sync_interval_seconds.max(1);
     tokio::spawn(async move {
@@ -1233,7 +1506,13 @@ async fn metrics(State(node): State<Node>) -> Result<impl IntoResponse, ApiError
                 "# TYPE nexus_gold_authentication_failures_total counter\n",
                 "nexus_gold_authentication_failures_total {}\n",
                 "# TYPE nexus_gold_rate_limited_requests_total counter\n",
-                "nexus_gold_rate_limited_requests_total {}\n"
+                "nexus_gold_rate_limited_requests_total {}\n",
+                "# TYPE nexus_fork_rejected_finality_total counter\n",
+                "nexus_fork_rejected_finality_total {}\n",
+                "# TYPE nexus_gossip_announcements_sent_total counter\n",
+                "nexus_gossip_announcements_sent_total {}\n",
+                "# TYPE nexus_gossip_blocks_skipped_total counter\n",
+                "nexus_gossip_blocks_skipped_total {}\n"
             ),
             chain.height(),
             chain.total_supply(),
@@ -1272,6 +1551,21 @@ async fn metrics(State(node): State<Node>) -> Result<impl IntoResponse, ApiError
                 .metrics
                 .rate_limited_requests
                 .load(Ordering::Relaxed),
+            body_node
+                .inner
+                .metrics
+                .fork_rejected_finality
+                .load(Ordering::Relaxed),
+            body_node
+                .inner
+                .metrics
+                .gossip_announcements_sent
+                .load(Ordering::Relaxed),
+            body_node
+                .inner
+                .metrics
+                .gossip_blocks_skipped
+                .load(Ordering::Relaxed),
         ))
     })
     .await?;
@@ -1297,12 +1591,46 @@ pub struct StatusResponse {
     pub peers: usize,
     pub admin_auth_enabled: bool,
     pub rpc_rate_limit_per_minute: u32,
+    #[serde(default)]
+    pub fork_rejected_finality_total: u64,
+    #[serde(default)]
+    pub last_finality_conflict_peer: Option<String>,
+    #[serde(default)]
+    pub last_finality_conflict_height: Option<u64>,
+    #[serde(default)]
+    pub finality_partition_warning: Option<String>,
 }
 
 async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
     let query_node = node.clone();
     let response = run_blocking(&node, move || {
         let chain = query_node.lock_chain()?;
+        let conflict = query_node
+            .inner
+            .last_finality_conflict
+            .lock()
+            .map_err(|_| NodeError::Internal("finality conflict lock poisoned".into()))?
+            .clone();
+        let fork_rejected_finality_total = query_node
+            .inner
+            .metrics
+            .fork_rejected_finality
+            .load(Ordering::Relaxed);
+        let (last_finality_conflict_peer, last_finality_conflict_height, finality_partition_warning) =
+            match conflict {
+                Some(conflict) => (
+                    Some(conflict.peer.clone()),
+                    Some(conflict.peer_height),
+                    Some(format!(
+                        "rejected peer {} at height {} (local height {}, local finality {}): common ancestor exceeds max_reorg_depth",
+                        conflict.peer,
+                        conflict.peer_height,
+                        conflict.local_height,
+                        conflict.finalized_height,
+                    )),
+                ),
+                None => (None, None, None),
+            };
         Ok(StatusResponse {
             chain_id: chain.chain_id(),
             genesis_hash: chain.genesis_hash(),
@@ -1320,6 +1648,10 @@ async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
                 .len(),
             admin_auth_enabled: query_node.inner.admin_token_hash.is_some(),
             rpc_rate_limit_per_minute: query_node.inner.rpc_rate_limit_per_minute,
+            fork_rejected_finality_total,
+            last_finality_conflict_peer,
+            last_finality_conflict_height,
+            finality_partition_warning,
         })
     })
     .await?;
@@ -1569,9 +1901,26 @@ pub struct JobSummary {
     pub exit_code: u32,
 }
 
-async fn pending_jobs(State(node): State<Node>) -> ApiResult<Vec<JobSummary>> {
+#[derive(Debug, Deserialize)]
+struct JobsQuery {
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn pending_jobs(
+    State(node): State<Node>,
+    Query(query): Query<JobsQuery>,
+) -> ApiResult<Vec<JobSummary>> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query
+        .limit
+        .unwrap_or(MAX_JOBS_PAGE_LIMIT)
+        .min(MAX_JOBS_PAGE_LIMIT);
     let query_node = node.clone();
-    let summaries = run_blocking(&node, move || available_job_summaries(&query_node)).await?;
+    let summaries = run_blocking(&node, move || {
+        available_job_summaries(&query_node, offset, limit)
+    })
+    .await?;
     Ok(Json(summaries))
 }
 
@@ -1587,13 +1936,20 @@ async fn pending_job(
     Ok(Json(pending))
 }
 
-fn available_job_summaries(node: &Node) -> Result<Vec<JobSummary>, NodeError> {
+fn available_job_summaries(
+    node: &Node,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<JobSummary>, NodeError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let chain = node.lock_chain()?;
-    let mut summaries = Vec::new();
+    let mut all_summaries = Vec::new();
     let mut seen = BTreeSet::new();
     for meta in chain.pending_job_summaries() {
         seen.insert(meta.id);
-        summaries.push(JobSummary {
+        all_summaries.push(JobSummary {
             id: meta.id,
             owner: hex::encode(meta.owner.0),
             bounty: meta.bounty,
@@ -1612,7 +1968,7 @@ fn available_job_summaries(node: &Node) -> Result<Vec<JobSummary>, NodeError> {
         let Transaction::PublishJob { payload, .. } = &transaction.transaction else {
             continue;
         };
-        summaries.push(JobSummary {
+        all_summaries.push(JobSummary {
             id: *id,
             owner: hex::encode(payload.sender.0),
             bounty: payload.bounty,
@@ -1622,7 +1978,17 @@ fn available_job_summaries(node: &Node) -> Result<Vec<JobSummary>, NodeError> {
             exit_code: payload.job.exit_code,
         });
     }
-    Ok(summaries)
+    let mut page = Vec::new();
+    let mut used_bytes = 2usize;
+    for summary in all_summaries.into_iter().skip(offset).take(limit) {
+        let entry_bytes = serde_json::to_vec(&summary)?.len().saturating_add(1);
+        if used_bytes.saturating_add(entry_bytes) > MAX_JOBS_RESPONSE_BYTES {
+            break;
+        }
+        used_bytes += entry_bytes;
+        page.push(summary);
+    }
+    Ok(page)
 }
 
 fn find_pending_job_info(node: &Node, id: Hash) -> Result<Option<PendingJobInfo>, NodeError> {
@@ -1761,10 +2127,11 @@ fn validate_pending_nonce_chain(
             break;
         }
         let cost = transaction_cost(pending)?;
+        let debit = effective_transaction_debit(pending)?;
         if available < cost {
             break;
         }
-        available -= cost;
+        available -= debit;
         expected_nonce = expected_nonce
             .checked_add(1)
             .ok_or(ChainError::AmountOverflow)?;
@@ -1782,6 +2149,15 @@ fn transaction_cost(transaction: &Transaction) -> Result<u64, ChainError> {
             .bounty
             .checked_add(payload.fee)
             .ok_or(ChainError::AmountOverflow),
+    }
+}
+
+fn effective_transaction_debit(transaction: &Transaction) -> Result<u64, ChainError> {
+    match transaction {
+        Transaction::Transfer { payload, .. } if payload.sender == payload.recipient => {
+            Ok(payload.fee)
+        }
+        _ => transaction_cost(transaction),
     }
 }
 
@@ -1805,7 +2181,7 @@ async fn submit_work(
     };
     let job_id = claim.job_id;
     let query_node = node.clone();
-    let hash = run_blocking(&node, move || {
+    let hash = run_work_blocking(&node, move || {
         let (job, context, verifier) = {
             let chain = query_node.lock_chain()?;
             let transactions = query_node.lock_transactions()?;
@@ -1830,6 +2206,24 @@ async fn submit_work(
             return Err(NodeError::Chain(ChainError::InvalidUsefulWork(
                 error.to_string(),
             )));
+        }
+        let chain = query_node.lock_chain()?;
+        if chain.tip() != context.parent {
+            query_node
+                .inner
+                .metrics
+                .rejected_work
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(NodeError::Chain(ChainError::InvalidParent));
+        }
+        let transactions = query_node.lock_transactions()?;
+        if find_job_for_work(&chain, &transactions, job_id).is_none() {
+            query_node
+                .inner
+                .metrics
+                .rejected_work
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(NodeError::Chain(ChainError::JobUnavailable(job_id)));
         }
         let mut work = query_node.lock_work()?;
         work.insert(job_id, miner, context.parent, claim)?;
@@ -1923,13 +2317,73 @@ async fn mine(
     Ok(Json(HashResponse { hash }))
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct BlockAnnouncement {
+    chain_id: Hash,
+    genesis_hash: Hash,
+    height: u64,
+    hash: Hash,
+    parent: Hash,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct BlockAnnounceResponse {
+    needed: bool,
+}
+
+async fn announce_block(
+    State(node): State<Node>,
+    Json(announcement): Json<BlockAnnouncement>,
+) -> ApiResult<BlockAnnounceResponse> {
+    let query_node = node.clone();
+    let needed = run_blocking(&node, move || {
+        let chain = query_node.lock_chain()?;
+        if announcement.chain_id != chain.chain_id() {
+            return Err(NodeError::Chain(ChainError::InvalidChainId));
+        }
+        if announcement.genesis_hash != chain.genesis_hash() {
+            return Err(NodeError::Chain(ChainError::InvalidGenesisHash));
+        }
+        let already_present = chain
+            .block_at(announcement.height)
+            .and_then(|block| block.hash().ok())
+            == Some(announcement.hash);
+        Ok(!already_present)
+    })
+    .await?;
+    Ok(Json(BlockAnnounceResponse { needed }))
+}
+
 async fn submit_block(
     State(node): State<Node>,
     Json(block): Json<Block>,
 ) -> ApiResult<HashResponse> {
     let blocking_node = node.clone();
     let accepted = block.clone();
-    let hash = run_blocking(&node, move || blocking_node.accept_block(accepted)).await?;
+    let hash = run_work_blocking(&node, move || {
+        if accepted.work.len() != 1 {
+            return Err(NodeError::Chain(ChainError::InvalidWorkCount(
+                accepted.work.len(),
+            )));
+        }
+        validate_future_timestamp(accepted.timestamp)?;
+        validate_block_wire_size(&accepted)?;
+        {
+            let chain = blocking_node.lock_chain()?;
+            let expected_height = chain.height() + 1;
+            if accepted.height != expected_height {
+                return Err(NodeError::Chain(ChainError::InvalidHeight {
+                    expected: expected_height,
+                    actual: accepted.height,
+                }));
+            }
+            if accepted.parent != chain.tip() {
+                return Err(NodeError::Chain(ChainError::InvalidParent));
+            }
+        }
+        blocking_node.accept_block(accepted)
+    })
+    .await?;
     node.spawn_broadcast_block(block);
     Ok(Json(HashResponse { hash }))
 }
@@ -2170,6 +2624,10 @@ impl Node {
                         ok = false;
                         break;
                     };
+                    let Ok(debit) = effective_transaction_debit(tx) else {
+                        ok = false;
+                        break;
+                    };
                     if available < cost {
                         ok = false;
                         break;
@@ -2184,7 +2642,7 @@ impl Node {
                         ok = false;
                         break;
                     }
-                    available -= cost;
+                    available -= debit;
                     expected_nonce = match expected_nonce.checked_add(1) {
                         Some(next) => next,
                         None => {
@@ -2227,6 +2685,9 @@ impl Node {
                 let Ok(cost) = transaction_cost(&tx) else {
                     break;
                 };
+                let Ok(debit) = effective_transaction_debit(&tx) else {
+                    break;
+                };
                 if available < cost {
                     break;
                 }
@@ -2237,7 +2698,7 @@ impl Node {
                 {
                     break;
                 }
-                available -= cost;
+                available -= debit;
                 expected_nonce = match expected_nonce.checked_add(1) {
                     Some(next) => next,
                     None => break,
@@ -2279,6 +2740,36 @@ async fn run_blocking<T: Send + 'static>(
     .await
     .map_err(|error| {
         warn!(%error, "blocking node task failed");
+        ApiError::internal("internal node error")
+    })?
+    .map_err(ApiError::from)
+}
+
+async fn run_work_blocking<T: Send + 'static>(
+    node: &Node,
+    operation: impl FnOnce() -> Result<T, NodeError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let work_permit = node
+        .inner
+        .work_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::capacity("node verification capacity is busy"))?;
+    let blocking_permit = node
+        .inner
+        .blocking_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("node blocking semaphore closed"))?;
+    task::spawn_blocking(move || {
+        let _work_permit = work_permit;
+        let _blocking_permit = blocking_permit;
+        operation()
+    })
+    .await
+    .map_err(|error| {
+        warn!(%error, "blocking node verification task failed");
         ApiError::internal("internal node error")
     })?
     .map_err(ApiError::from)
@@ -2691,7 +3182,7 @@ mod tests {
             .unwrap()
             .insert(job_id, publication)
             .unwrap();
-        let summaries = available_job_summaries(&node).unwrap();
+        let summaries = available_job_summaries(&node, 0, MAX_JOBS_PAGE_LIMIT).unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, job_id);
         let found = find_pending_job_info(&node, job_id).unwrap().unwrap();
@@ -2887,5 +3378,454 @@ mod tests {
         assert_eq!(node.height().unwrap(), 1);
         assert_eq!(node.lock_transactions().unwrap().len(), 0);
         assert_eq!(node.lock_work().unwrap().len(), 0);
+    }
+
+    fn mine_test_blocks(node: &Node, owner: &HybridSigningKey, miner: Address, count: u64) {
+        let elf = include_bytes!("../../vm/test/fib_10.elf").to_vec();
+        let parsed = nexus_core::nvm::ElfFile::from_bytes(&elf).unwrap();
+        let job = nexus_chain::Job {
+            program: elf,
+            public_input: vec![],
+            exit_code: 0,
+        };
+        let (chain_id, genesis_hash) = {
+            let chain = node.lock_chain().unwrap();
+            (chain.chain_id(), chain.genesis_hash())
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for offset in 0..count {
+            let nonce = {
+                let chain = node.lock_chain().unwrap();
+                chain.next_nonce(owner.into())
+            };
+            let publish =
+                Transaction::signed_job(owner, chain_id, genesis_hash, job.clone(), 20, 1, nonce)
+                    .unwrap();
+            let job_id = publish.id().unwrap();
+            let parent = {
+                let chain = node.lock_chain().unwrap();
+                chain.tip()
+            };
+            let context = nexus_chain::WorkContext {
+                chain_id,
+                genesis_hash,
+                parent,
+                job_id,
+                miner,
+            };
+            let (view, trace) =
+                nexus_core::nvm::k_trace(parsed.clone(), &context.associated_data(), &[], &[], 1)
+                    .unwrap();
+            let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
+            let claim = WorkClaim {
+                job_id,
+                public_output: view.view_public_output().unwrap_or_default(),
+                proof: postcard::to_stdvec(&nexus_chain::NexusWorkProof {
+                    proof,
+                    memory_layout: trace.memory_layout,
+                })
+                .unwrap(),
+            };
+            let block = Block::new(
+                offset + 1,
+                parent,
+                now + offset + 1,
+                miner,
+                vec![publish],
+                vec![claim],
+            )
+            .unwrap();
+            node.accept_block(block).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_finality_partition_diagnostics_when_peer_diverges_beyond_reorg_limit() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let peer_dir = tempfile::tempdir().unwrap();
+        let owner = key(1);
+        let faucet = Address::from(&owner);
+        let local_miner = address(2);
+        let peer_miner = address(3);
+
+        let make_config = |data_dir: PathBuf| NodeConfig {
+            network_name: "node-partition-test".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir,
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(faucet.0),
+            faucet_balance: 1_000_000,
+            block_reward: 50,
+            max_supply: 10_000_000,
+            minimum_job_bounty: 10,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 60,
+            max_reorg_depth: 1,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: 16,
+            rpc_timeout_seconds: 30,
+            trusted_proxy_ips: vec![],
+        };
+
+        let local = Node::open(&make_config(local_dir.path().into())).unwrap();
+        let peer = Node::open(&make_config(peer_dir.path().into())).unwrap();
+        // Diverge immediately from genesis beyond max_reorg_depth (1): 2 vs 3 blocks.
+        mine_test_blocks(&local, &owner, local_miner, 2);
+        mine_test_blocks(&peer, &owner, peer_miner, 3);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_router = peer.router();
+        let peer_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                peer_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let peer_url = format!("http://{peer_addr}");
+        local.sync_from_peer(&peer_url).await;
+        assert_eq!(local.height().unwrap(), 2);
+
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_router = local.router();
+        let local_server = tokio::spawn(async move {
+            axum::serve(
+                local_listener,
+                local_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let status_body: StatusResponse = client
+            .get(format!("http://{local_addr}/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_body.fork_rejected_finality_total, 1);
+        assert_eq!(
+            status_body.last_finality_conflict_peer.as_deref(),
+            Some(peer_url.as_str())
+        );
+        assert_eq!(status_body.last_finality_conflict_height, Some(3));
+        assert!(status_body
+            .finality_partition_warning
+            .as_deref()
+            .is_some_and(|msg| msg.contains("max_reorg_depth")));
+
+        let metrics_text = client
+            .get(format!("http://{local_addr}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics_text.contains("nexus_fork_rejected_finality_total 1\n"));
+
+        peer_server.abort();
+        local_server.abort();
+    }
+
+    #[tokio::test]
+    async fn hash_first_gossip_skips_known_blocks_and_falls_back_on_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = key(1);
+        let config = NodeConfig {
+            network_name: "node-gossip-test".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir: dir.path().into(),
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(address(1).0),
+            faucet_balance: 1_000_000,
+            block_reward: 50,
+            max_supply: 10_000_000,
+            minimum_job_bounty: 10,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 60,
+            max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: 16,
+            rpc_timeout_seconds: 30,
+            trusted_proxy_ips: vec![],
+        };
+        let node = Node::open(&config).unwrap();
+        mine_test_blocks(&node, &owner, address(2), 1);
+        let block = {
+            let chain = node.lock_chain().unwrap();
+            chain.block_at(1).unwrap().as_ref().clone()
+        };
+        let block_hash = block.hash().unwrap();
+        let (chain_id, genesis_hash) = {
+            let chain = node.lock_chain().unwrap();
+            (chain.chain_id(), chain.genesis_hash())
+        };
+
+        // Check /v1/blocks/announce on a real node: false for existing block 1, true for block 2.
+        let real_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real_addr = real_listener.local_addr().unwrap();
+        let real_router = node.router();
+        let real_server = tokio::spawn(async move {
+            axum::serve(
+                real_listener,
+                real_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let already: BlockAnnounceResponse = client
+            .post(format!("http://{real_addr}/v1/blocks/announce"))
+            .json(&BlockAnnouncement {
+                chain_id,
+                genesis_hash,
+                height: 1,
+                hash: block_hash,
+                parent: block.parent,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!already.needed);
+        let needed: BlockAnnounceResponse = client
+            .post(format!("http://{real_addr}/v1/blocks/announce"))
+            .json(&BlockAnnouncement {
+                chain_id,
+                genesis_hash,
+                height: 2,
+                hash: Hash([7; 32]),
+                parent: block_hash,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(needed.needed);
+        real_server.abort();
+
+        // Mock Peer A: already has block (needed: false) -> full /v1/blocks must not be called.
+        let peer_a_announces = Arc::new(AtomicU64::new(0));
+        let peer_a_blocks = Arc::new(AtomicU64::new(0));
+        let peer_a_app = {
+            let announces = Arc::clone(&peer_a_announces);
+            let blocks = Arc::clone(&peer_a_blocks);
+            Router::new()
+                .route(
+                    "/v1/blocks/announce",
+                    post(move || {
+                        let announces = Arc::clone(&announces);
+                        async move {
+                            announces.fetch_add(1, Ordering::Relaxed);
+                            Json(BlockAnnounceResponse { needed: false })
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/blocks",
+                    post(move || {
+                        let blocks = Arc::clone(&blocks);
+                        async move {
+                            blocks.fetch_add(1, Ordering::Relaxed);
+                            StatusCode::OK
+                        }
+                    }),
+                )
+        };
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let server_a = tokio::spawn(async move {
+            axum::serve(listener_a, peer_a_app).await.unwrap();
+        });
+
+        // Mock Peer B: legacy peer without /v1/blocks/announce (404) -> falls back to /v1/blocks.
+        let peer_b_blocks = Arc::new(AtomicU64::new(0));
+        let peer_b_app = {
+            let blocks = Arc::clone(&peer_b_blocks);
+            Router::new().route(
+                "/v1/blocks",
+                post(move || {
+                    let blocks = Arc::clone(&blocks);
+                    async move {
+                        blocks.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }
+                }),
+            )
+        };
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let server_b = tokio::spawn(async move {
+            axum::serve(listener_b, peer_b_app).await.unwrap();
+        });
+
+        {
+            let mut peers = node.inner.peers.write().unwrap();
+            peers.insert(format!("http://{addr_a}"));
+            peers.insert(format!("http://{addr_b}"));
+        }
+        node.broadcast_block(&block).await;
+
+        assert_eq!(peer_a_announces.load(Ordering::Relaxed), 1);
+        assert_eq!(peer_a_blocks.load(Ordering::Relaxed), 0);
+        assert_eq!(peer_b_blocks.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            node.inner
+                .metrics
+                .gossip_announcements_sent
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            node.inner
+                .metrics
+                .gossip_blocks_skipped
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        server_a.abort();
+        server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn self_transfer_preserves_pending_balance_and_jobs_paginate() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = key(1);
+        let config = NodeConfig {
+            network_name: "node-self-tx-paginate-test".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir: dir.path().into(),
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(Address::from(&owner).0),
+            faucet_balance: 100,
+            block_reward: 50,
+            max_supply: 10_000_000,
+            minimum_job_bounty: 10,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 60,
+            max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: 16,
+            rpc_timeout_seconds: 30,
+            trusted_proxy_ips: vec![],
+        };
+        let node = Node::open(&config).unwrap();
+        let (chain_id, genesis_hash) = {
+            let chain = node.lock_chain().unwrap();
+            (chain.chain_id(), chain.genesis_hash())
+        };
+        let self_tx = Transaction::signed_transfer(
+            &owner,
+            chain_id,
+            genesis_hash,
+            Address::from(&owner),
+            100,
+            0,
+            0,
+        )
+        .unwrap();
+        {
+            let chain = node.lock_chain().unwrap();
+            let mut pool = node.lock_transactions().unwrap();
+            pool.insert(self_tx.id().unwrap(), self_tx).unwrap();
+
+            let elf = include_bytes!("../../vm/test/fib_10.elf").to_vec();
+            let job = nexus_chain::Job {
+                program: elf,
+                public_input: vec![],
+                exit_code: 0,
+            };
+            let job_tx1 =
+                Transaction::signed_job(&owner, chain_id, genesis_hash, job.clone(), 20, 0, 1)
+                    .unwrap();
+            validate_pending_nonce_chain(&chain, &pool, &job_tx1).unwrap();
+            pool.insert(job_tx1.id().unwrap(), job_tx1).unwrap();
+
+            let job_tx2 =
+                Transaction::signed_job(&owner, chain_id, genesis_hash, job, 20, 0, 2).unwrap();
+            validate_pending_nonce_chain(&chain, &pool, &job_tx2).unwrap();
+            pool.insert(job_tx2.id().unwrap(), job_tx2).unwrap();
+        }
+
+        let page1 = available_job_summaries(&node, 0, 1).unwrap();
+        let page2 = available_job_summaries(&node, 1, 1).unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page2.len(), 1);
+        assert_ne!(page1[0].id, page2[0].id);
+    }
+
+    #[tokio::test]
+    async fn permitted_reorg_syncs_across_common_ancestor() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let peer_dir = tempfile::tempdir().unwrap();
+        let owner = key(1);
+        let make_config = |data_dir: PathBuf| NodeConfig {
+            network_name: "node-permitted-reorg-test".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir,
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(Address::from(&owner).0),
+            faucet_balance: 1_000_000,
+            block_reward: 50,
+            max_supply: 10_000_000,
+            minimum_job_bounty: 10,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 60,
+            max_reorg_depth: 2,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 120,
+            rpc_max_concurrent_requests: 16,
+            rpc_timeout_seconds: 30,
+            trusted_proxy_ips: vec![],
+        };
+        let local = Node::open(&make_config(local_dir.path().into())).unwrap();
+        let peer = Node::open(&make_config(peer_dir.path().into())).unwrap();
+        mine_test_blocks(&local, &owner, address(2), 2);
+        mine_test_blocks(&peer, &owner, address(3), 3);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_router = peer.router();
+        let peer_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                peer_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        local.sync_from_peer(&format!("http://{peer_addr}")).await;
+        assert_eq!(local.height().unwrap(), 3);
+        let peer_tip = peer.lock_chain().unwrap().tip();
+        assert_eq!(local.lock_chain().unwrap().tip(), peer_tip);
+        peer_server.abort();
     }
 }

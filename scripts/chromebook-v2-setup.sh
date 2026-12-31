@@ -156,9 +156,16 @@ if [[ ! -f "$TOKEN_FILE" ]]; then
 fi
 chmod 0600 "$TOKEN_FILE"
 
+echo "Verifying encrypted v2 wallet addresses (prompts for wallet passwords)..."
 OWNER_ADDRESS="$("$BIN_DIR/nexus-wallet" --wallet "$OWNER_WALLET" address)"
 FAUCET_ADDRESS="$("$BIN_DIR/nexus-wallet" --wallet "$FAUCET_WALLET" address)"
 MINER_ADDRESS="$("$BIN_DIR/nexus-wallet" --wallet "$MINER_WALLET" address)"
+
+# Note: this creates a standalone local v2 genesis from your own owner/faucet
+# addresses unless the tracked templates already specify a shared public genesis.
+# To join a multi-node public testnet, copy its published genesis parameters
+# into ~/nexus-gold/nexus-node-v2.json and ~/nexus-gold/nexus-faucet-v2.json
+# instead of generating per-operator genesis addresses.
 
 export NEXUS_REPO_DIR="$REPO_DIR"
 export NEXUS_CONFIG_DIR="$CONFIG_DIR"

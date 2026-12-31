@@ -22,7 +22,7 @@ use thiserror::Error;
 use tokio::{net::TcpListener, sync::Mutex};
 use tower::{limit::GlobalConcurrencyLimitLayer, ServiceBuilder};
 use tower_http::timeout::TimeoutLayer;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
@@ -121,6 +121,7 @@ struct AppState {
 struct NodeStatus {
     chain_id: Hash,
     genesis_hash: Hash,
+    finalized_height: u64,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +134,8 @@ struct AccountPendingResponse {
 #[derive(Deserialize)]
 struct TransactionStatusResponse {
     status: String,
+    #[serde(default)]
+    height: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -212,6 +215,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ledger,
         })),
     };
+    {
+        let node = state.config.node_url.trim_end_matches('/');
+        let mut runtime = state.runtime.lock().await;
+        if let Err(error) = reconcile_pending_payouts(
+            &state.client,
+            node,
+            state.faucet_address,
+            state.chain_id,
+            state.genesis_hash,
+            state.config.reserve_balance,
+            state.config.transaction_fee,
+            &mut runtime,
+        )
+        .await
+        {
+            warn!(status = %error.status, message = %error.message, "startup payout reconciliation deferred");
+        }
+    }
+    let reconcile_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let node = reconcile_state.config.node_url.trim_end_matches('/');
+            let mut runtime = reconcile_state.runtime.lock().await;
+            if let Err(error) = reconcile_pending_payouts(
+                &reconcile_state.client,
+                node,
+                reconcile_state.faucet_address,
+                reconcile_state.chain_id,
+                reconcile_state.genesis_hash,
+                reconcile_state.config.reserve_balance,
+                reconcile_state.config.transaction_fee,
+                &mut runtime,
+            )
+            .await
+            {
+                warn!(status = %error.status, message = %error.message, "background payout reconciliation deferred");
+            }
+        }
+    });
     let router = Router::new()
         .route("/health", get(health))
         .route("/v1/status", get(status))
@@ -279,6 +324,7 @@ async fn claim(
         state.faucet_address,
         state.chain_id,
         state.genesis_hash,
+        state.config.reserve_balance,
         state.config.transaction_fee,
         &mut runtime,
     )
@@ -349,12 +395,14 @@ async fn claim(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_pending_payouts(
     client: &reqwest::Client,
     node: &str,
     faucet_address: Address,
     chain_id: Hash,
     genesis_hash: Hash,
+    reserve_balance: u64,
     transaction_fee: u64,
     runtime: &mut Runtime,
 ) -> Result<(), ApiError> {
@@ -362,6 +410,13 @@ async fn reconcile_pending_payouts(
     if pending.is_empty() {
         return Ok(());
     }
+    let node_status: NodeStatus = client
+        .get(format!("{node}/v1/status"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     let account: AccountPendingResponse = client
         .get(format!(
             "{node}/v1/accounts/{}/pending",
@@ -385,7 +440,12 @@ async fn reconcile_pending_payouts(
             .await?;
         match tx_status.status.as_str() {
             "confirmed" => {
-                runtime.ledger.mark_delivered(record.transaction_id)?;
+                if tx_status
+                    .height
+                    .is_some_and(|height| height <= node_status.finalized_height)
+                {
+                    runtime.ledger.mark_delivered(record.transaction_id)?;
+                }
             }
             "pending" => {
                 return Err(ApiError::unavailable(
@@ -393,6 +453,13 @@ async fn reconcile_pending_payouts(
                 ));
             }
             _ => {
+                let required = reserve_balance
+                    .checked_add(record.amount)
+                    .and_then(|amount| amount.checked_add(transaction_fee))
+                    .ok_or_else(|| ApiError::internal("faucet balance requirement overflow"))?;
+                if account.confirmed_balance < required {
+                    return Err(ApiError::unavailable("faucet reserve protection is active"));
+                }
                 let Some(transaction) = record.transaction else {
                     continue;
                 };

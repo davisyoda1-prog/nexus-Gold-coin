@@ -190,28 +190,23 @@ fn create_allowed_section_map<'a>(
     let string_table = string_table_opt.ok_or(ParserError::NoStringTable)?;
 
     // Build the section map
-    let section_map = section_headers
-        .iter()
-        .filter_map(|section_header| {
-            // Get the section name
-            let section_name = string_table
-                .get(section_header.sh_name as usize)
-                .expect("Failed to get section name");
+    let mut section_map = HashMap::new();
+    for section_header in section_headers.iter() {
+        let section_name = string_table
+            .get(section_header.sh_name as usize)
+            .map_err(|_| ParserError::NoStringTable)?;
 
-            // Check if the section name starts with any of the allowed prefixes
-            if ALLOWED_SECTIONS
-                .iter()
-                .any(|prefix| section_name.starts_with(prefix))
-            {
-                // Calculate start and end addresses of the section
-                let start_address = section_header.sh_offset;
-                let end_address = start_address + section_header.sh_size;
-                Some((section_name, (start_address, end_address)))
-            } else {
-                None
-            }
-        })
-        .collect();
+        // Check if the section name starts with any of the allowed prefixes
+        if ALLOWED_SECTIONS
+            .iter()
+            .any(|prefix| section_name.starts_with(prefix))
+        {
+            // Calculate start and end addresses of the section
+            let start_address = section_header.sh_offset;
+            let end_address = start_address.saturating_add(section_header.sh_size);
+            section_map.insert(section_name, (start_address, end_address));
+        }
+    }
     Ok(section_map)
 }
 
@@ -221,6 +216,7 @@ fn create_allowed_section_map<'a>(
 /// This function processes the content of an ELF segment, determining whether it contains
 /// executable code or data, and appropriately populates either the instructions vector
 /// or the memory image map.
+#[allow(clippy::too_many_arguments)]
 fn parse_segment_content(
     segment: &ProgramHeader,
     section_map: &HashMap<&str, (u64, u64)>,
@@ -229,10 +225,19 @@ fn parse_segment_content(
     readonly_memory_image: &mut BTreeMap<u32, u32>,
     memory_image: &mut BTreeMap<u32, u32>,
     metadata: &mut Vec<u32>,
+    max_decoded_bytes: usize,
+    max_instructions: usize,
 ) -> Result<()> {
     let is_executable_segment = (segment.p_flags & abi::PF_X) != 0;
     let (segment_virtual_address, segment_physical_address, segment_size) =
         parse_segment_info(segment)?;
+    if segment_size as u64 > max_decoded_bytes as u64 {
+        return Err(ParserError::MemorySpanExceedsLimit {
+            max_bytes: max_decoded_bytes,
+            actual_bytes: segment_size as u64,
+        }
+        .into());
+    }
 
     for offset_in_segment in (0..segment_size).step_by(WORD_SIZE as _) {
         // Calculate the memory address for this word
@@ -296,18 +301,48 @@ fn parse_segment_content(
         };
 
         match word_type {
-            Some(WordType::Instruction) => instructions.push(word),
+            Some(WordType::Instruction) => {
+                if instructions.len() >= max_instructions {
+                    return Err(ParserError::InstructionCountExceedsLimit {
+                        max_instructions,
+                        actual_instructions: instructions.len() + 1,
+                    }
+                    .into());
+                }
+                instructions.push(word);
+            }
             Some(WordType::ReadOnlyData) => {
+                if readonly_memory_image.len().saturating_mul(WORD_SIZE) >= max_decoded_bytes {
+                    return Err(ParserError::MemorySpanExceedsLimit {
+                        max_bytes: max_decoded_bytes,
+                        actual_bytes: (readonly_memory_image.len() + 1) as u64 * WORD_SIZE as u64,
+                    }
+                    .into());
+                }
                 if readonly_memory_image.insert(memory_address, word).is_some() {
                     return Err(ParserError::DuplicateMemoryAddress.into());
                 }
             }
             Some(WordType::Data) => {
+                if memory_image.len().saturating_mul(WORD_SIZE) >= max_decoded_bytes {
+                    return Err(ParserError::MemorySpanExceedsLimit {
+                        max_bytes: max_decoded_bytes,
+                        actual_bytes: (memory_image.len() + 1) as u64 * WORD_SIZE as u64,
+                    }
+                    .into());
+                }
                 if memory_image.insert(memory_address, word).is_some() {
                     return Err(ParserError::DuplicateMemoryAddress.into());
                 }
             }
             Some(WordType::Metadata) => {
+                if metadata.len().saturating_mul(WORD_SIZE) >= max_decoded_bytes {
+                    return Err(ParserError::MemorySpanExceedsLimit {
+                        max_bytes: max_decoded_bytes,
+                        actual_bytes: (metadata.len() + 1) as u64 * WORD_SIZE as u64,
+                    }
+                    .into());
+                }
                 metadata.push(word);
             }
             None => (),
@@ -482,7 +517,17 @@ fn debug_segment_info(segment: &ProgramHeader, section_map: &HashMap<&str, (u64,
 /// # Errors
 ///
 /// Returns a `ParserError` if any parsing or validation errors occur.
+#[allow(dead_code)]
 pub fn parse_segments(elf: &ElfBytes<LittleEndian>, data: &[u8]) -> Result<ParsedElfData> {
+    parse_segments_bounded(elf, data, usize::MAX, usize::MAX)
+}
+
+pub fn parse_segments_bounded(
+    elf: &ElfBytes<LittleEndian>,
+    data: &[u8],
+    max_decoded_bytes: usize,
+    max_instructions: usize,
+) -> Result<ParsedElfData> {
     let mut instructions = Instructions::new();
     let mut writable_memory = RawMemoryImage::new();
     let mut readonly_memory = RawMemoryImage::new();
@@ -517,6 +562,8 @@ pub fn parse_segments(elf: &ElfBytes<LittleEndian>, data: &[u8]) -> Result<Parse
             &mut readonly_memory,
             &mut writable_memory,
             &mut metadata,
+            max_decoded_bytes,
+            max_instructions,
         )?;
     }
 
@@ -528,10 +575,16 @@ pub fn parse_segments(elf: &ElfBytes<LittleEndian>, data: &[u8]) -> Result<Parse
         base_address as u32
     };
 
+    let readonly_memory =
+        MemorySegmentImage::try_from_contiguous_btree_bounded(&readonly_memory, max_decoded_bytes)?;
+    let remaining_bytes = max_decoded_bytes.saturating_sub(readonly_memory.len_bytes());
+    let writable_memory =
+        MemorySegmentImage::try_from_contiguous_btree_bounded(&writable_memory, remaining_bytes)?;
+
     Ok(ParsedElfData {
         instructions,
-        readonly_memory: MemorySegmentImage::try_from_contiguous_btree(&readonly_memory)?,
-        writable_memory: MemorySegmentImage::try_from_contiguous_btree(&writable_memory)?,
+        readonly_memory,
+        writable_memory,
         base_address,
         nexus_metadata: metadata,
     })
@@ -587,5 +640,28 @@ mod tests {
             parse_precompile_metadata(&elf, &elf_bytes).unwrap(),
             HashMap::<u16, String>::default()
         );
+    }
+
+    #[test]
+    fn test_bounded_elf_parser_rejects_oversized_memory_span() {
+        let elf_bytes = read_testing_binary_from_path!("/test/fib_10.elf");
+        let parsed = crate::elf::ElfFile::from_bytes_bounded(&elf_bytes, 1024 * 1024, 65536);
+        assert!(parsed.is_ok());
+
+        let too_tight = crate::elf::ElfFile::from_bytes_bounded(&elf_bytes, 64, 65536);
+        assert!(too_tight.is_err());
+
+        let mut sparse = std::collections::BTreeMap::new();
+        sparse.insert(0x1000_u32, 1_u32);
+        sparse.insert(0x1000_0000_u32, 2_u32);
+        let err =
+            crate::memory::MemorySegmentImage::try_from_contiguous_btree_bounded(&sparse, 4096)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::VMErrorKind::ElfError(
+                crate::elf::ElfError::MemorySpanExceedsLimit { .. }
+            )
+        ));
     }
 }

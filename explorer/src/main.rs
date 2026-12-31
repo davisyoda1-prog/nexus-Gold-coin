@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path, Request, State},
+    extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -176,8 +176,24 @@ async fn node_status(State(state): State<AppState>) -> Result<Response, ApiError
     proxy_get(&state, &state.node_url, "/v1/status").await
 }
 
-async fn jobs(State(state): State<AppState>) -> Result<Response, ApiError> {
-    proxy_get(&state, &state.node_url, "/v1/jobs").await
+#[derive(Deserialize)]
+struct JobsQuery {
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn jobs(
+    State(state): State<AppState>,
+    Query(query): Query<JobsQuery>,
+) -> Result<Response, ApiError> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(200).min(200);
+    proxy_get(
+        &state,
+        &state.node_url,
+        &format!("/v1/jobs?offset={offset}&limit={limit}"),
+    )
+    .await
 }
 
 async fn block(
