@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     fs,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -29,6 +30,9 @@ use tracing_subscriber::EnvFilter;
 
 const MAX_CLAIM_BYTES: usize = 1024;
 const MAX_UPSTREAM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
+const TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(3);
+const BLOCK_CACHE_TTL: Duration = Duration::from_secs(10);
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
 const STYLE_CSS: &str = include_str!("../static/style.css");
@@ -80,6 +84,16 @@ impl ExplorerConfig {
     }
 }
 
+struct CachedResponse {
+    bytes: Bytes,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Default)]
+struct ResponseCache(Arc<tokio::sync::Mutex<BTreeMap<String, CachedResponse>>>);
+
+use axum::body::Bytes;
+
 #[derive(Clone)]
 struct AppState {
     node_url: Arc<str>,
@@ -88,6 +102,7 @@ struct AppState {
     cors_allowed_origins: Arc<[(String, HeaderValue)]>,
     allow_private_network: bool,
     client: Client,
+    cache: ResponseCache,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,6 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cors_allowed_origins: cors_allowed_origins.into(),
         allow_private_network: config.allow_private_network,
         client,
+        cache: ResponseCache::default(),
     };
     let app = build_app(state, config.max_concurrent_requests, timeout);
     let listener = TcpListener::bind(config.listen).await?;
@@ -176,7 +192,7 @@ async fn health() -> StatusCode {
 }
 
 async fn node_status(State(state): State<AppState>) -> Result<Response, ApiError> {
-    proxy_get(&state, &state.node_url, "/v1/status").await
+    proxy_get_cached(&state, &state.node_url, "/v1/status", TELEMETRY_CACHE_TTL).await
 }
 
 #[derive(Deserialize)]
@@ -192,10 +208,11 @@ async fn jobs(
 ) -> Result<Response, ApiError> {
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(200).min(200);
-    proxy_get(
+    proxy_get_cached(
         &state,
         &state.node_url,
         &format!("/v1/jobs?offset={offset}&limit={limit}"),
+        TELEMETRY_CACHE_TTL,
     )
     .await
 }
@@ -204,10 +221,11 @@ async fn block(
     State(state): State<AppState>,
     Path(height): Path<u64>,
 ) -> Result<Response, ApiError> {
-    proxy_get(
+    proxy_get_cached(
         &state,
         &state.node_url,
         &format!("/v1/explorer/blocks/{height}"),
+        BLOCK_CACHE_TTL,
     )
     .await
 }
@@ -221,7 +239,7 @@ async fn account(
 }
 
 async fn faucet_status(State(state): State<AppState>) -> Result<Response, ApiError> {
-    proxy_get(&state, &state.faucet_url, "/v1/status").await
+    proxy_get_cached(&state, &state.faucet_url, "/v1/status", TELEMETRY_CACHE_TTL).await
 }
 
 async fn faucet_claim(
@@ -408,7 +426,51 @@ async fn proxy_get(state: &AppState, base_url: &str, path: &str) -> Result<Respo
     upstream_response(response).await
 }
 
-async fn upstream_response(response: reqwest::Response) -> Result<Response, ApiError> {
+async fn proxy_get_cached(
+    state: &AppState,
+    base_url: &str,
+    path: &str,
+    ttl: Duration,
+) -> Result<Response, ApiError> {
+    let key = format!("{base_url}{path}");
+    let now = Instant::now();
+    {
+        let cache = state.cache.0.lock().await;
+        if let Some(entry) = cache.get(&key) {
+            if entry.expires_at > now {
+                return Ok(json_bytes_response(StatusCode::OK, entry.bytes.clone()));
+            }
+        }
+    }
+    let response = state.client.get(&key).send().await?;
+    let (status, bytes) = read_upstream_bytes(response).await?;
+    if status == StatusCode::OK {
+        let mut cache = state.cache.0.lock().await;
+        let insert_at = Instant::now();
+        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
+            cache.retain(|_, entry| entry.expires_at > insert_at);
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+        }
+        cache.insert(
+            key,
+            CachedResponse {
+                bytes: bytes.clone(),
+                expires_at: insert_at + ttl,
+            },
+        );
+    }
+    Ok(json_bytes_response(status, bytes))
+}
+
+async fn read_upstream_bytes(response: reqwest::Response) -> Result<(StatusCode, Bytes), ApiError> {
     if response.content_length().unwrap_or(0) > MAX_UPSTREAM_BYTES as u64 {
         return Err(ApiError::bad_gateway("upstream response is too large"));
     }
@@ -422,6 +484,10 @@ async fn upstream_response(response: reqwest::Response) -> Result<Response, ApiE
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok((status, Bytes::from(bytes)))
+}
+
+fn json_bytes_response(status: StatusCode, bytes: Bytes) -> Response {
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -432,7 +498,12 @@ async fn upstream_response(response: reqwest::Response) -> Result<Response, ApiE
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     add_security_headers(&mut response);
-    Ok(response)
+    response
+}
+
+async fn upstream_response(response: reqwest::Response) -> Result<Response, ApiError> {
+    let (status, bytes) = read_upstream_bytes(response).await?;
+    Ok(json_bytes_response(status, bytes))
 }
 
 fn static_response(content_type: &'static str, body: &'static str) -> Response {
@@ -683,6 +754,7 @@ mod tests {
                 cors_allowed_origins: Arc::from([]),
                 allow_private_network: false,
                 client: Client::new(),
+                cache: ResponseCache::default(),
             };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -746,6 +818,7 @@ mod tests {
             cors_allowed_origins: Arc::from(parse_allowed_origins(&[allowed.clone()]).unwrap()),
             allow_private_network: true,
             client: Client::new(),
+            cache: ResponseCache::default(),
         };
         let app = build_app(state, 8, Duration::from_secs(5));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -845,5 +918,62 @@ mod tests {
         assert_eq!(unknown_jobs_query.status(), StatusCode::BAD_REQUEST);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn caches_shared_telemetry_queries_within_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream_hits = Arc::clone(&hits);
+        let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = node_listener.local_addr().unwrap();
+        let node_server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/status",
+                get(move || {
+                    let hits = Arc::clone(&upstream_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        "{\"height\":7}"
+                    }
+                }),
+            );
+            axum::serve(node_listener, app).await.unwrap();
+        });
+
+        let state = AppState {
+            node_url: format!("http://{node_addr}").into(),
+            faucet_url: "http://127.0.0.1:1".into(),
+            trusted_proxy_ips: Arc::from([]),
+            cors_allowed_origins: Arc::from([]),
+            allow_private_network: false,
+            client: Client::new(),
+            cache: ResponseCache::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_app(state, 8, Duration::from_secs(5))
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = Client::new();
+        for _ in 0..5 {
+            let resp = client
+                .get(format!("http://{addr}/api/status"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.text().await.unwrap(), "{\"height\":7}");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        server.abort();
+        node_server.abort();
     }
 }

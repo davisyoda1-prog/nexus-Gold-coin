@@ -428,6 +428,19 @@ mod linux {
         filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
         filter.push(stmt(BPF_RET | BPF_K, errno_eperm));
 
+        // Allow tgkill only when targeting this worker's own PID so it cannot signal other processes.
+        let self_pid = std::process::id();
+        filter.push(jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_tgkill as u32,
+            0,
+            4,
+        ));
+        filter.push(stmt(BPF_LD | BPF_W | BPF_ABS, DATA_ARG0_LOW_OFFSET));
+        filter.push(jump(BPF_JMP | BPF_JEQ | BPF_K, self_pid, 0, 1));
+        filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        filter.push(stmt(BPF_RET | BPF_K, errno_eperm));
+
         let allowed_syscalls: &[libc::c_long] = &[
             libc::SYS_read,
             libc::SYS_write,
@@ -464,7 +477,6 @@ mod linux {
             libc::SYS_geteuid,
             libc::SYS_getgid,
             libc::SYS_getegid,
-            libc::SYS_tgkill,
             libc::SYS_exit,
             libc::SYS_exit_group,
             libc::SYS_restart_syscall,
@@ -518,6 +530,7 @@ mod tests {
 
         let workdir = SandboxWorkdir::create_read_only();
         let write_target = secret_dir.path().join("escape.txt");
+        let parent_pid = std::process::id() as libc::pid_t;
 
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
@@ -525,6 +538,15 @@ mod tests {
             let _ = std::env::set_current_dir(workdir.path());
             if apply_worker_sandbox(2 * 1024 * 1024 * 1024).is_err() {
                 unsafe { libc::_exit(10) };
+            }
+            // 0. Signaling the parent PID via tgkill must be denied, while self tgkill succeeds.
+            if unsafe { libc::syscall(libc::SYS_tgkill, parent_pid, parent_pid, 0) } == 0 {
+                unsafe { libc::_exit(19) };
+            }
+            let own_pid = unsafe { libc::getpid() };
+            let own_tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+            if unsafe { libc::syscall(libc::SYS_tgkill, own_pid, own_tid, 0) } != 0 {
+                unsafe { libc::_exit(20) };
             }
             // 1. Secret files must be unreadable.
             if let Err(err) = fs::read(&wallet_file) {

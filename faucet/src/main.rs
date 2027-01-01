@@ -27,6 +27,7 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
+const MAX_RECONCILE_LOOKUPS_PER_TICK: usize = 24;
 
 #[derive(Parser)]
 #[command(
@@ -105,6 +106,17 @@ impl FaucetConfig {
 struct Runtime {
     signing_key: HybridSigningKey,
     ledger: FaucetLedger,
+    confirmed_tip_cache: std::collections::BTreeMap<Hash, (Hash, u64)>,
+}
+
+impl Runtime {
+    fn new(signing_key: HybridSigningKey, ledger: FaucetLedger) -> Self {
+        Self {
+            signing_key,
+            ledger,
+            confirmed_tip_cache: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -122,6 +134,8 @@ struct NodeStatus {
     chain_id: Hash,
     genesis_hash: Hash,
     finalized_height: u64,
+    #[serde(default)]
+    tip: Hash,
 }
 
 #[derive(Deserialize)]
@@ -211,10 +225,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         genesis_hash: node_status.genesis_hash,
         faucet_address: configured_address,
         client,
-        runtime: Arc::new(Mutex::new(Runtime {
-            signing_key,
-            ledger,
-        })),
+        runtime: Arc::new(Mutex::new(Runtime::new(signing_key, ledger))),
     };
     {
         let node = state.config.node_url.trim_end_matches('/');
@@ -236,7 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let reconcile_state = state.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -428,7 +439,25 @@ async fn reconcile_pending_payouts(
         .error_for_status()?
         .json()
         .await?;
+    let mut lookups = 0usize;
     for record in pending {
+        if node_status.tip != Hash::default() {
+            if let Some(&(observed_tip, confirmed_height)) =
+                runtime.confirmed_tip_cache.get(&record.transaction_id)
+            {
+                if observed_tip == node_status.tip {
+                    if confirmed_height <= node_status.finalized_height {
+                        runtime.ledger.mark_delivered(record.transaction_id)?;
+                        runtime.confirmed_tip_cache.remove(&record.transaction_id);
+                    }
+                    continue;
+                }
+            }
+        }
+        if lookups >= MAX_RECONCILE_LOOKUPS_PER_TICK {
+            break;
+        }
+        lookups += 1;
         let tx_status: TransactionStatusResponse = client
             .get(format!(
                 "{node}/v1/transactions/{}/status",
@@ -441,19 +470,25 @@ async fn reconcile_pending_payouts(
             .await?;
         match tx_status.status.as_str() {
             "confirmed" => {
-                if tx_status
-                    .height
-                    .is_some_and(|height| height <= node_status.finalized_height)
-                {
-                    runtime.ledger.mark_delivered(record.transaction_id)?;
+                if let Some(height) = tx_status.height {
+                    if height <= node_status.finalized_height {
+                        runtime.ledger.mark_delivered(record.transaction_id)?;
+                        runtime.confirmed_tip_cache.remove(&record.transaction_id);
+                    } else if node_status.tip != Hash::default() {
+                        runtime
+                            .confirmed_tip_cache
+                            .insert(record.transaction_id, (node_status.tip, height));
+                    }
                 }
             }
             "pending" => {
+                runtime.confirmed_tip_cache.remove(&record.transaction_id);
                 return Err(ApiError::unavailable(
                     "previous faucet payout is pending block confirmation",
                 ));
             }
             _ => {
+                runtime.confirmed_tip_cache.remove(&record.transaction_id);
                 let required = reserve_balance
                     .checked_add(record.amount)
                     .and_then(|amount| amount.checked_add(transaction_fee))
@@ -783,6 +818,8 @@ mod tests {
         chain_id: Hash,
         genesis_hash: Hash,
         finalized_height: Arc<Mutex<u64>>,
+        tip: Arc<Mutex<Hash>>,
+        status_lookups: Arc<Mutex<usize>>,
         confirmed_next_nonce: Arc<Mutex<u64>>,
         finalized_next_nonce: Arc<Mutex<u64>>,
         tx_statuses: TxStatusMap,
@@ -799,6 +836,8 @@ mod tests {
             chain_id,
             genesis_hash,
             finalized_height: Arc::new(Mutex::new(0)),
+            tip: Arc::new(Mutex::new(Hash([1; 32]))),
+            status_lookups: Arc::new(Mutex::new(0)),
             confirmed_next_nonce: Arc::new(Mutex::new(0)),
             finalized_next_nonce: Arc::new(Mutex::new(0)),
             tx_statuses: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -810,10 +849,12 @@ mod tests {
             axum::extract::State(st): axum::extract::State<MockNodeState>,
         ) -> Json<serde_json::Value> {
             let fin = *st.finalized_height.lock().await;
+            let tip = *st.tip.lock().await;
             Json(serde_json::json!({
                 "chain_id": st.chain_id,
                 "genesis_hash": st.genesis_hash,
                 "finalized_height": fin,
+                "tip": tip,
             }))
         }
 
@@ -834,6 +875,7 @@ mod tests {
             axum::extract::State(st): axum::extract::State<MockNodeState>,
             AxumPath(id): AxumPath<String>,
         ) -> Json<serde_json::Value> {
+            *st.status_lookups.lock().await += 1;
             let hash = parse_hash(&id).unwrap();
             let map = st.tx_statuses.lock().await;
             let (status, height) = map
@@ -923,10 +965,7 @@ mod tests {
             genesis_hash,
             faucet_address,
             client: reqwest::Client::new(),
-            runtime: Arc::new(Mutex::new(Runtime {
-                signing_key,
-                ledger,
-            })),
+            runtime: Arc::new(Mutex::new(Runtime::new(signing_key, ledger))),
         }
     }
 
@@ -961,10 +1000,7 @@ mod tests {
                 transaction: Some(tx),
             })
             .unwrap();
-        let mut runtime = Runtime {
-            signing_key,
-            ledger,
-        };
+        let mut runtime = Runtime::new(signing_key, ledger);
         mock.tx_statuses
             .lock()
             .await
@@ -985,7 +1021,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(runtime.ledger.pending_payouts().len(), 1);
+        assert_eq!(*mock.status_lookups.lock().await, 1);
 
+        // Reconciling again while tip is unchanged must skip re-querying confirmed payouts.
+        reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*mock.status_lookups.lock().await, 1);
+
+        // Changing tip invalidates the confirmation cache and forces a fresh lookup.
+        *mock.tip.lock().await = Hash([2; 32]);
         *mock.finalized_height.lock().await = 2;
         reconcile_pending_payouts(
             &client,
@@ -1034,10 +1088,7 @@ mod tests {
                 transaction: Some(tx),
             })
             .unwrap();
-        let mut runtime = Runtime {
-            signing_key,
-            ledger,
-        };
+        let mut runtime = Runtime::new(signing_key, ledger);
         *mock.confirmed_next_nonce.lock().await = 0;
 
         let client = reqwest::Client::new();
@@ -1092,10 +1143,7 @@ mod tests {
                 transaction: Some(original),
             })
             .unwrap();
-        let mut runtime = Runtime {
-            signing_key,
-            ledger,
-        };
+        let mut runtime = Runtime::new(signing_key, ledger);
         *mock.confirmed_next_nonce.lock().await = 1;
         *mock.finalized_next_nonce.lock().await = 0;
 

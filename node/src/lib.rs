@@ -2347,7 +2347,7 @@ async fn transaction_by_id(
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TransactionStatusResponse {
     pub id: Hash,
-    pub status: &'static str,
+    pub status: String,
     pub height: Option<u64>,
 }
 
@@ -2362,16 +2362,16 @@ async fn transaction_status(
         if let Some(height) = chain.confirmed_transaction_height(id) {
             return Ok(TransactionStatusResponse {
                 id,
-                status: "confirmed",
+                status: "confirmed".to_owned(),
                 height: Some(height),
             });
         }
         drop(chain);
         let transactions = query_node.lock_transactions()?;
         let status = if transactions.contains_key(&id) {
-            "pending"
+            "pending".to_owned()
         } else {
-            "unknown"
+            "unknown".to_owned()
         };
         Ok(TransactionStatusResponse {
             id,

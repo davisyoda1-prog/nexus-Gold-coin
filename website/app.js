@@ -44,7 +44,10 @@ function normalizeEndpoint(raw) {
     throw new Error("Invalid URL format.");
   }
   const isLoopback =
-    parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "[::1]" ||
+    parsed.hostname === "::1";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
     throw new Error("Use https:// for remote servers (http:// is allowed only for localhost/127.0.0.1).");
   }
