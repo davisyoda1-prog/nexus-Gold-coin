@@ -3,9 +3,11 @@ use std::marker::PhantomData;
 use num_traits::Zero;
 use stwo::{
     core::{
-        air::Component,
+        air::{Component, Components},
         channel::{Blake2sChannel, Channel},
-        fields::qm31::SecureField,
+        circle::CirclePoint,
+        fields::qm31::{SecureField, SECURE_EXTENSION_DEGREE},
+        fri::FriConfig,
         pcs::{CommitmentSchemeVerifier, PcsConfig, TreeVec},
         poly::circle::CanonicCoset,
         proof::StarkProof,
@@ -82,6 +84,14 @@ pub type BaseComponent = (
 /// to downstream crates. ram_init_final() modifies multiplicities for multiplicity256(), so the ordering between these is important.
 /// Default maximum trace log size accepted by `verify_bounded` to cap verifier memory.
 pub const DEFAULT_MAX_VERIFIER_LOG_SIZE: u32 = 18;
+const EXPECTED_COMMITMENT_TREES: usize = 4;
+
+fn consensus_pcs_config() -> PcsConfig {
+    PcsConfig {
+        pow_bits: 16,
+        fri_config: FriConfig::new(0, 1, 84),
+    }
+}
 
 const BASE_EXTENSIONS: &[ExtensionComponent] = &[
     ExtensionComponent::final_reg(),
@@ -185,7 +195,7 @@ impl<C: MachineChip + Sync> Machine<C> {
             )
             .collect();
 
-        let config = PcsConfig::default();
+        let config = consensus_pcs_config();
         // Precompute twiddles.
         let twiddles = SimdBackend::precompute_twiddles(
             CanonicCoset::new(
@@ -389,9 +399,13 @@ impl<C: MachineChip + Sync> Machine<C> {
                 "log size len mismatch".to_string(),
             ));
         }
-        if proof.commitments.len() <= INTERACTION_TRACE_IDX {
+        if proof.commitments.len() != EXPECTED_COMMITMENT_TREES
+            || proof.decommitments.len() != EXPECTED_COMMITMENT_TREES
+            || proof.queried_values.len() != EXPECTED_COMMITMENT_TREES
+            || proof.sampled_values.len() != EXPECTED_COMMITMENT_TREES
+        {
             return Err(VerificationError::InvalidStructure(
-                "missing proof commitments".to_string(),
+                "unexpected proof tree count".to_string(),
             ));
         }
         if claimed_sum.iter().sum::<SecureField>() != SecureField::zero() {
@@ -412,7 +426,17 @@ impl<C: MachineChip + Sync> Machine<C> {
             max_log_size,
         )?;
 
-        let config = PcsConfig::default();
+        let config = consensus_pcs_config();
+        if proof.config.pow_bits != config.pow_bits
+            || proof.config.fri_config.log_blowup_factor != config.fri_config.log_blowup_factor
+            || proof.config.fri_config.log_last_layer_degree_bound
+                != config.fri_config.log_last_layer_degree_bound
+            || proof.config.fri_config.n_queries != config.fri_config.n_queries
+        {
+            return Err(VerificationError::InvalidStructure(
+                "proof PCS config does not match consensus parameters".to_string(),
+            ));
+        }
         let verifier_channel = &mut Blake2sChannel::default();
         for &byte in ad {
             verifier_channel.mix_u64(byte.into());
@@ -425,7 +449,7 @@ impl<C: MachineChip + Sync> Machine<C> {
 
         // simulate the prover and compute expected commitment to preprocessed trace
         {
-            let config = PcsConfig::default();
+            let config = consensus_pcs_config();
             let verifier_channel = &mut verifier_channel.clone();
             let twiddles = SimdBackend::precompute_twiddles(
                 CanonicCoset::new(
@@ -543,6 +567,29 @@ impl<C: MachineChip + Sync> Machine<C> {
             &log_sizes[INTERACTION_TRACE_IDX],
             verifier_channel,
         );
+
+        let expected_components = Components {
+            components: components_ref.clone(),
+            n_preprocessed_columns: log_sizes[PREPROCESSED_TRACE_IDX].len(),
+        };
+        let mut expected_sample_points = expected_components.mask_points(CirclePoint::zero());
+        expected_sample_points.push(vec![vec![CirclePoint::zero()]; SECURE_EXTENSION_DEGREE]);
+        if proof.sampled_values.len() != expected_sample_points.len()
+            || proof
+                .sampled_values
+                .iter()
+                .zip(expected_sample_points.iter())
+                .any(|(actual_tree, expected_tree)| {
+                    actual_tree.len() != expected_tree.len()
+                        || actual_tree.iter().zip(expected_tree.iter()).any(
+                            |(actual_col, expected_col)| actual_col.len() != expected_col.len(),
+                        )
+                })
+        {
+            return Err(VerificationError::InvalidStructure(
+                "unexpected sampled_values shape".to_string(),
+            ));
+        }
 
         verify(&components_ref, verifier_channel, commitment_scheme, proof)
     }
@@ -716,11 +763,62 @@ mod tests {
             Err(VerificationError::InvalidStructure(_))
         ));
 
-        let mut truncated_sum = proof;
+        let mut truncated_sum = proof.clone();
         truncated_sum.claimed_sum.pop();
         assert!(matches!(
             Machine::<BaseComponent>::verify(
                 truncated_sum,
+                view.get_program_memory(),
+                &[],
+                &[],
+                view.get_exit_code(),
+                view.get_public_output(),
+            ),
+            Err(VerificationError::InvalidStructure(_))
+        ));
+
+        assert!(consensus_pcs_config().security_bits() >= 100);
+
+        // Extra commitment / malformed sampled_values shape / weaker PcsConfig must fail cleanly.
+        let mut extra_tree = proof.clone();
+        extra_tree
+            .stark_proof
+            .0
+            .commitments
+            .0
+            .push(extra_tree.stark_proof.0.commitments[0]);
+        assert!(matches!(
+            Machine::<BaseComponent>::verify(
+                extra_tree,
+                view.get_program_memory(),
+                &[],
+                &[],
+                view.get_exit_code(),
+                view.get_public_output(),
+            ),
+            Err(VerificationError::InvalidStructure(_))
+        ));
+
+        let mut bad_sampled = proof.clone();
+        bad_sampled.stark_proof.0.sampled_values[0].pop();
+        assert!(matches!(
+            Machine::<BaseComponent>::verify_bounded(
+                bad_sampled,
+                view.get_program_memory(),
+                &[],
+                &[],
+                view.get_exit_code(),
+                view.get_public_output(),
+                DEFAULT_MAX_VERIFIER_LOG_SIZE,
+            ),
+            Err(VerificationError::InvalidStructure(_))
+        ));
+
+        let mut weak_cfg = proof;
+        weak_cfg.stark_proof.0.config = PcsConfig::default();
+        assert!(matches!(
+            Machine::<BaseComponent>::verify(
+                weak_cfg,
                 view.get_program_memory(),
                 &[],
                 &[],

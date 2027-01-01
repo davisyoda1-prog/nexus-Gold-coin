@@ -54,8 +54,12 @@ const MAX_STATUS_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_ANNOUNCE_RESPONSE_BYTES: usize = 1024;
 const MAX_ADMIN_BYTES: usize = 4 * 1024;
 const MAX_MEMPOOL_ITEMS: usize = 2_000;
+const MAX_MEMPOOL_PER_SENDER: usize = 64;
+const MAX_MEMPOOL_BYTES_PER_SENDER: usize = 4 * 1024 * 1024;
 const MAX_TRANSACTION_POOL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORK_POOL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WORK_PER_JOB: usize = 16;
+const MAX_WORK_PER_MINER: usize = 64;
 const MAX_MEMPOOL_RESPONSE_ITEMS: usize = 200;
 const MAX_MEMPOOL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JOBS_PAGE_LIMIT: usize = 200;
@@ -589,6 +593,26 @@ impl TransactionPool {
         id: Hash,
         transaction: Transaction,
     ) -> Result<(bool, bool), ApiError> {
+        let sender = transaction.sender();
+        let bytes = postcard::to_stdvec(&transaction)
+            .map_err(NodeError::from)?
+            .len();
+        if !self.entries.contains_key(&id) {
+            let mut sender_count = 0usize;
+            let mut sender_bytes = bytes;
+            for entry in self.entries.values() {
+                if entry.transaction.sender() == sender {
+                    sender_count += 1;
+                    sender_bytes = sender_bytes.saturating_add(entry.bytes);
+                }
+            }
+            if sender_count >= MAX_MEMPOOL_PER_SENDER || sender_bytes > MAX_MEMPOOL_BYTES_PER_SENDER
+            {
+                return Err(ApiError::capacity(
+                    "sender pending transaction limit exceeded",
+                ));
+            }
+        }
         self.insert_with_limits(
             id,
             transaction,
@@ -673,26 +697,45 @@ impl TransactionPool {
                     .checked_add(bytes)
                     .is_none_or(|total| total > max_bytes)
             {
-                let victim = by_sender
-                    .iter()
-                    .filter_map(|(sender, list)| {
-                        let (nonce, entry_id, fee, entry_bytes) = list.last().copied()?;
+                // Evaluate every evictable suffix per sender so high-fee tail nonces cannot
+                // shield low/zero-fee ancestor prefixes from eviction.
+                let mut best_victim: Option<(Address, usize, u64, usize, Hash)> = None;
+                for (sender, list) in &by_sender {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    let mut suffix_fee = 0_u64;
+                    let mut suffix_bytes = 0_usize;
+                    for start_idx in (0..list.len()).rev() {
+                        let (nonce, entry_id, entry_fee, entry_bytes) = list[start_idx];
                         if *sender == candidate_sender && nonce < candidate_nonce {
-                            return None;
+                            break;
                         }
-                        if fee_rate_cmp(fee, entry_bytes, candidate_fee, bytes) != CmpOrdering::Less
+                        suffix_fee = suffix_fee.saturating_add(entry_fee);
+                        suffix_bytes = suffix_bytes.saturating_add(entry_bytes);
+                        if fee_rate_cmp(suffix_fee, suffix_bytes, candidate_fee, bytes)
+                            != CmpOrdering::Less
                         {
-                            return None;
+                            continue;
                         }
-                        Some((*sender, entry_id, fee, entry_bytes))
-                    })
-                    .min_by(|a, b| {
-                        fee_rate_cmp(a.2, a.3, b.2, b.3)
-                            .then_with(|| b.3.cmp(&a.3))
-                            .then_with(|| a.1.cmp(&b.1))
-                    });
+                        let candidate_victim =
+                            (*sender, start_idx, suffix_fee, suffix_bytes, entry_id);
+                        let is_worse = match best_victim {
+                            None => true,
+                            Some((_, _, best_fee, best_bytes, best_id)) => {
+                                fee_rate_cmp(suffix_fee, suffix_bytes, best_fee, best_bytes)
+                                    .then_with(|| best_bytes.cmp(&suffix_bytes))
+                                    .then_with(|| entry_id.cmp(&best_id))
+                                    == CmpOrdering::Less
+                            }
+                        };
+                        if is_worse {
+                            best_victim = Some(candidate_victim);
+                        }
+                    }
+                }
 
-                let Some((victim_sender, victim_id, _, victim_bytes)) = victim else {
+                let Some((victim_sender, start_idx, _, _, _)) = best_victim else {
                     let message = if remaining_len >= max_items {
                         "transaction mempool is full"
                     } else {
@@ -701,11 +744,13 @@ impl TransactionPool {
                     return Err(ApiError::capacity(message));
                 };
                 if let Some(list) = by_sender.get_mut(&victim_sender) {
-                    list.pop();
+                    let drained = list.drain(start_idx..);
+                    for (_, victim_id, _, victim_bytes) in drained {
+                        remaining_len -= 1;
+                        remaining_bytes = remaining_bytes.saturating_sub(victim_bytes);
+                        evicted_ids.push(victim_id);
+                    }
                 }
-                remaining_len -= 1;
-                remaining_bytes = remaining_bytes.saturating_sub(victim_bytes);
-                evicted_ids.push(victim_id);
             }
         }
 
@@ -844,6 +889,22 @@ impl WorkPool {
             self.total_bytes = new_total;
             self.entries.insert(key, WorkEntry { claim, bytes });
             return Ok(());
+        }
+        let job_claims = self
+            .entries
+            .keys()
+            .filter(|(j, _, p)| *j == job_id && *p == parent)
+            .count();
+        if job_claims >= MAX_WORK_PER_JOB {
+            return Err(NodeError::Capacity(
+                "per-job work mempool limit exceeded".into(),
+            ));
+        }
+        let miner_claims = self.entries.keys().filter(|(_, m, _)| *m == miner).count();
+        if miner_claims >= MAX_WORK_PER_MINER {
+            return Err(NodeError::Capacity(
+                "per-miner work mempool limit exceeded".into(),
+            ));
         }
         if self.entries.len() >= MAX_MEMPOOL_ITEMS {
             return Err(NodeError::Capacity("work mempool is full".into()));
@@ -1025,7 +1086,12 @@ impl Node {
                 gossip_queued_bytes: Arc::new(Mutex::new(0)),
                 gossip_tx,
                 gossip_rx: Mutex::new(Some(gossip_rx)),
-                trusted_proxy_ips: config.trusted_proxy_ips.clone(),
+                trusted_proxy_ips: config
+                    .trusted_proxy_ips
+                    .iter()
+                    .copied()
+                    .map(canonical_proxy_ip)
+                    .collect(),
                 rate_windows: Mutex::new(BTreeMap::new()),
                 last_finality_conflict: Mutex::new(None),
                 metrics: Metrics::default(),
@@ -1035,6 +1101,15 @@ impl Node {
 
     pub fn router(&self) -> Router {
         let rate_limited = Router::new()
+            .route("/metrics", get(metrics))
+            .route("/v1/status", get(status))
+            .route("/v1/accounts/{address}", get(account))
+            .route("/v1/accounts/{address}/pending", get(account_pending))
+            .route("/v1/transactions/{id}", get(transaction_by_id))
+            .route("/v1/transactions/{id}/status", get(transaction_status))
+            .route("/v1/explorer/blocks/{height}", get(block_summary))
+            .route("/v1/jobs", get(pending_jobs))
+            .route("/v1/jobs/{id}", get(pending_job))
             .route("/v1/blocks/{height}", get(block_at))
             .route(
                 "/v1/blocks",
@@ -1070,15 +1145,6 @@ impl Node {
 
         Router::new()
             .route("/health", get(health))
-            .route("/metrics", get(metrics))
-            .route("/v1/status", get(status))
-            .route("/v1/accounts/{address}", get(account))
-            .route("/v1/accounts/{address}/pending", get(account_pending))
-            .route("/v1/transactions/{id}", get(transaction_by_id))
-            .route("/v1/transactions/{id}/status", get(transaction_status))
-            .route("/v1/explorer/blocks/{height}", get(block_summary))
-            .route("/v1/jobs", get(pending_jobs))
-            .route("/v1/jobs/{id}", get(pending_job))
             .merge(rate_limited)
             .layer(
                 ServiceBuilder::new()
@@ -1130,13 +1196,13 @@ impl Node {
         client: Option<SocketAddr>,
         headers: &HeaderMap,
     ) -> Result<(), ApiError> {
-        let client_ip = resolve_client_ip(
+        let client_ip = canonical_rate_limit_ip(resolve_client_ip(
             client
                 .map(|address| address.ip())
                 .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             headers,
             &self.inner.trusted_proxy_ips,
-        )?;
+        )?);
         let now = Instant::now();
         let mut windows = self
             .inner
@@ -1147,11 +1213,13 @@ impl Node {
             windows
                 .retain(|_, window| now.duration_since(window.started) < Duration::from_secs(60));
             if windows.len() >= MAX_RATE_CLIENTS {
-                self.inner
-                    .metrics
-                    .rate_limited_requests
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(ApiError::capacity("rate-limit client table is full"));
+                if let Some(oldest_ip) = windows
+                    .iter()
+                    .min_by_key(|(_, window)| window.started)
+                    .map(|(ip, _)| *ip)
+                {
+                    windows.remove(&oldest_ip);
+                }
             }
         }
         let window = windows.entry(client_ip).or_insert(RateWindow {
@@ -3540,12 +3608,34 @@ fn validate_block_wire_size(block: &Block) -> Result<(), NodeError> {
     Ok(())
 }
 
+fn canonical_proxy_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+    }
+}
+
+fn canonical_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match canonical_proxy_ip(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            // Group IPv6 /64 subnets together so rotating /128 addresses cannot evade limits.
+            let masked = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+            IpAddr::V6(Ipv6Addr::from(masked))
+        }
+    }
+}
+
 fn resolve_client_ip(
     peer: IpAddr,
     headers: &HeaderMap,
     trusted_proxies: &[IpAddr],
 ) -> Result<IpAddr, ApiError> {
-    if !trusted_proxies.contains(&peer) {
+    let peer = canonical_proxy_ip(peer);
+    if !trusted_proxies
+        .iter()
+        .any(|proxy| canonical_proxy_ip(*proxy) == peer)
+    {
         return Ok(peer);
     }
     let forwarded = headers.get_all("x-forwarded-for");
@@ -3558,17 +3648,19 @@ fn resolve_client_ip(
             .to_str()
             .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
         for address in field.split(',') {
-            addresses.push(
-                address
-                    .trim()
-                    .parse::<IpAddr>()
-                    .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For client address"))?,
-            );
+            let parsed = address
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For client address"))?;
+            addresses.push(canonical_proxy_ip(parsed));
         }
     }
     let mut client = peer;
     for address in addresses.into_iter().rev() {
-        if !trusted_proxies.contains(&client) {
+        if !trusted_proxies
+            .iter()
+            .any(|proxy| canonical_proxy_ip(*proxy) == client)
+        {
             break;
         }
         client = address;
@@ -5373,5 +5465,177 @@ mod tests {
             .collect();
         // First is job_tx (reserved with WorkClaim), then high_tx ahead of low_tx regardless of address order.
         assert_eq!(tx_ids, vec![job_id, high_id, low_id]);
+    }
+
+    #[test]
+    fn zero_fee_prefix_cannot_shield_mempool_and_work_pool_is_bounded_per_job() {
+        let chain_id = Hash::digest(b"shield-test");
+        let genesis_hash = Hash::digest(b"shield-genesis");
+        let attacker = key(30);
+        let victim = key(31);
+
+        // Attacker chains [fee=0, fee=0, fee=100]; average suffix rate is 100 / 3*bytes.
+        let z0 =
+            Transaction::signed_transfer(&attacker, chain_id, genesis_hash, address(1), 1, 0, 0)
+                .unwrap();
+        let z1 =
+            Transaction::signed_transfer(&attacker, chain_id, genesis_hash, address(1), 1, 0, 1)
+                .unwrap();
+        let tail =
+            Transaction::signed_transfer(&attacker, chain_id, genesis_hash, address(1), 1, 100, 2)
+                .unwrap();
+        let legit =
+            Transaction::signed_transfer(&victim, chain_id, genesis_hash, address(1), 1, 50, 0)
+                .unwrap();
+
+        let mut pool = TransactionPool::default();
+        pool.insert_with_limits(z0.id().unwrap(), z0.clone(), 3, 128 * 1024)
+            .unwrap();
+        pool.insert_with_limits(z1.id().unwrap(), z1.clone(), 3, 128 * 1024)
+            .unwrap();
+        pool.insert_with_limits(tail.id().unwrap(), tail.clone(), 3, 128 * 1024)
+            .unwrap();
+
+        // Legitimate tx (50/tx > 100/3tx) evicts the shielded suffix cleanly.
+        pool.insert_with_limits(legit.id().unwrap(), legit.clone(), 3, 128 * 1024)
+            .unwrap();
+        assert!(pool.contains_key(&legit.id().unwrap()));
+        assert!(!pool.contains_key(&tail.id().unwrap()));
+
+        // WorkPool caps distinct miners per job to MAX_WORK_PER_JOB.
+        let mut work_pool = WorkPool::default();
+        let job_id = Hash([9; 32]);
+        let parent = Hash([8; 32]);
+        for i in 0..MAX_WORK_PER_JOB {
+            work_pool
+                .insert(
+                    job_id,
+                    address(i as u8 + 1),
+                    parent,
+                    WorkClaim {
+                        job_id,
+                        public_output: vec![],
+                        proof: vec![1],
+                    },
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            work_pool.insert(
+                job_id,
+                address(99),
+                parent,
+                WorkClaim {
+                    job_id,
+                    public_output: vec![],
+                    proof: vec![1],
+                },
+            ),
+            Err(NodeError::Capacity(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_covers_read_routes_normalizes_ipv6_and_evicts_oldest() {
+        let (_dir, node) = work_test_node(4);
+        let mapped_proxy: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let trusted = [canonical_proxy_ip("127.0.0.1".parse().unwrap())];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "2001:db8:1234:5678::1".parse().unwrap());
+        assert_eq!(
+            resolve_client_ip(mapped_proxy, &headers, &trusted).unwrap(),
+            "2001:db8:1234:5678::1".parse::<IpAddr>().unwrap()
+        );
+
+        // Two rotating /128 addresses in the same /64 must share the rate-limit bucket.
+        let mut headers_b = HeaderMap::new();
+        headers_b.insert(
+            "x-forwarded-for",
+            "2001:db8:1234:5678::dead".parse().unwrap(),
+        );
+        let peer_sock: SocketAddr = "[::ffff:127.0.0.1]:4444".parse().unwrap();
+        let rl_dir = tempfile::tempdir().unwrap();
+        let test_config = NodeConfig {
+            network_name: "rl-test".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            public_url: "http://127.0.0.1:8080".into(),
+            data_dir: rl_dir.path().to_path_buf(),
+            peers: vec![],
+            treasury_address: hex::encode(address(9).0),
+            faucet_address: hex::encode(address(1).0),
+            faucet_balance: 1_000,
+            block_reward: 100,
+            max_supply: 10_000,
+            minimum_job_bounty: 10,
+            treasury_share_percent: 5,
+            sync_interval_seconds: 10,
+            max_reorg_depth: 64,
+            admin_token_env: None,
+            rpc_rate_limit_per_minute: 2,
+            rpc_max_concurrent_requests: 8,
+            rpc_timeout_seconds: 5,
+            trusted_proxy_ips: vec!["127.0.0.1".parse().unwrap()],
+        };
+        let rl_node = Node::open(&test_config).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                rl_node
+                    .router()
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        // Two /v1/status calls allowed, 3rd returns 429; /health remains 204.
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/jobs"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
+        server.abort();
+
+        // Direct check_rate_limit shares bucket for two /128s in the same /64 and ::ffff:127.0.0.1 proxy.
+        assert!(node.check_rate_limit(Some(peer_sock), &headers).is_ok());
+        assert_eq!(
+            canonical_rate_limit_ip("2001:db8:1234:5678::1".parse().unwrap()),
+            canonical_rate_limit_ip("2001:db8:1234:5678::dead".parse().unwrap())
+        );
     }
 }

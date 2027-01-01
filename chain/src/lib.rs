@@ -396,6 +396,8 @@ pub enum NexusProofError {
         required_rows: usize,
         max_rows: usize,
     },
+    #[error("the proof contains unexpected trailing bytes")]
+    TrailingProofBytes,
     #[error("proof verification aborted unexpectedly")]
     VerificationPanic,
 }
@@ -472,6 +474,57 @@ fn validate_job_ram_budget(
         ));
     }
     let max_rows = 1usize << nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE;
+    if !elf.rom_image.is_empty() {
+        let rom_len = u32::try_from(elf.rom_image.len_bytes()).map_err(|_| {
+            NexusProofError::RamTraceBudgetExceeded {
+                required_rows: usize::MAX,
+                max_rows,
+            }
+        })?;
+        let rom_end =
+            elf.rom_image
+                .base()
+                .checked_add(rom_len)
+                .ok_or(NexusProofError::MemoryLayout(
+                    nexus_core::nvm::ViewError::Overflow,
+                ))?;
+        if elf.rom_image.base() < elf.base || rom_end < elf.rom_image.base() {
+            return Err(NexusProofError::MemoryLayout(
+                nexus_core::nvm::ViewError::InvalidMemoryLayout("invalid ROM image bounds"),
+            ));
+        }
+    }
+    if !elf.ram_image.is_empty() {
+        let ram_len = u32::try_from(elf.ram_image.len_bytes()).map_err(|_| {
+            NexusProofError::RamTraceBudgetExceeded {
+                required_rows: usize::MAX,
+                max_rows,
+            }
+        })?;
+        let ram_end =
+            elf.ram_image
+                .base()
+                .checked_add(ram_len)
+                .ok_or(NexusProofError::MemoryLayout(
+                    nexus_core::nvm::ViewError::Overflow,
+                ))?;
+        if elf.ram_image.base() < elf.base || ram_end < elf.ram_image.base() {
+            return Err(NexusProofError::MemoryLayout(
+                nexus_core::nvm::ViewError::InvalidMemoryLayout("invalid RAM image bounds"),
+            ));
+        }
+    }
+    if !elf.rom_image.is_empty() && !elf.ram_image.is_empty() {
+        let rom_start = elf.rom_image.base();
+        let rom_end = rom_start + elf.rom_image.len_bytes() as u32;
+        let ram_start = elf.ram_image.base();
+        let ram_end = ram_start + elf.ram_image.len_bytes() as u32;
+        if rom_start < ram_end && ram_start < rom_end {
+            return Err(NexusProofError::MemoryLayout(
+                nexus_core::nvm::ViewError::InvalidMemoryLayout("ROM and RAM images overlap"),
+            ));
+        }
+    }
     if u32::try_from(job.public_input.len()).is_err() {
         return Err(NexusProofError::RamTraceBudgetExceeded {
             required_rows: usize::MAX,
@@ -521,7 +574,11 @@ impl UsefulWorkVerifier for NexusProofVerifier {
     ) -> Result<(), Self::Error> {
         let _permit = VERIFICATION_GATE.acquire();
         match catch_unwind(AssertUnwindSafe(|| -> Result<(), NexusProofError> {
-            let proof: NexusWorkProof = postcard::from_bytes(&claim.proof)?;
+            let (proof, trailing): (NexusWorkProof, &[u8]) =
+                postcard::take_from_bytes(&claim.proof)?;
+            if !trailing.is_empty() {
+                return Err(NexusProofError::TrailingProofBytes);
+            }
             let elf = nexus_core::nvm::ElfFile::from_bytes_bounded(
                 &job.program,
                 MAX_ELF_DECODED_BYTES,
@@ -2002,6 +2059,14 @@ mod tests {
         assert!(NexusProofVerifier
             .verify(&tampered_entry_job, &claim, context)
             .is_err());
+
+        // Appending trailing padding bytes to claim.proof must be rejected.
+        let mut padded_claim = claim.clone();
+        padded_claim.proof.extend_from_slice(&[0xaa; 64]);
+        assert!(matches!(
+            NexusProofVerifier.verify(&real_job, &padded_claim, context),
+            Err(NexusProofError::TrailingProofBytes)
+        ));
 
         // Far-future timestamps beyond MAX_FUTURE_BLOCK_SECONDS must be rejected at consensus.
         let now = current_unix_seconds().unwrap();

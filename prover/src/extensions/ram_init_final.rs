@@ -98,12 +98,17 @@ impl FrameworkEval for RamInitFinalEval {
         }
         // Enforce: public_output_flag * (ram_final_value - public_output_value) = 0
         eval.add_constraint(
-            preprocessed_output_flag * (ram_final_value.clone() - preprocessed_output_value),
+            preprocessed_output_flag.clone()
+                * (ram_final_value.clone() - preprocessed_output_value),
         );
 
-        // Enforce RemInitFinalFlag is boolean
+        // Enforce RamInitFinalFlag is boolean and forced to 1 on every active public row.
         eval.add_constraint(
             ram_init_final_flag.clone() * (ram_init_final_flag.clone() - E::F::one()),
+        );
+        eval.add_constraint(
+            (preprocessed_init_flag.clone() + preprocessed_output_flag)
+                * (ram_init_final_flag.clone() - E::F::one()),
         );
 
         self.constrain_add_initial_values(

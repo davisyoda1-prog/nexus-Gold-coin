@@ -358,12 +358,23 @@ async fn cors_middleware(State(state): State<AppState>, request: Request, next: 
     response
 }
 
+fn canonical_proxy_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+    }
+}
+
 fn resolve_client_ip(
     peer: IpAddr,
     headers: &HeaderMap,
     trusted_proxies: &[IpAddr],
 ) -> Result<IpAddr, ApiError> {
-    if !trusted_proxies.contains(&peer) {
+    let peer = canonical_proxy_ip(peer);
+    if !trusted_proxies
+        .iter()
+        .any(|proxy| canonical_proxy_ip(*proxy) == peer)
+    {
         return Ok(peer);
     }
     let mut chain = Vec::new();
@@ -372,18 +383,21 @@ fn resolve_client_ip(
             .to_str()
             .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For header"))?;
         for address in forwarded.split(',') {
-            chain.push(
-                address
-                    .trim()
-                    .parse::<IpAddr>()
-                    .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For address"))?,
-            );
+            let parsed = address
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|_| ApiError::bad_request("invalid X-Forwarded-For address"))?;
+            chain.push(canonical_proxy_ip(parsed));
         }
     }
     Ok(chain
         .iter()
         .rev()
-        .find(|address| !trusted_proxies.contains(address))
+        .find(|address| {
+            !trusted_proxies
+                .iter()
+                .any(|proxy| canonical_proxy_ip(*proxy) == **address)
+        })
         .or_else(|| chain.first())
         .copied()
         .unwrap_or(peer))

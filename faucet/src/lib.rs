@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Seek, SeekFrom, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +15,18 @@ use thiserror::Error;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const MAX_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 const COMPACT_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn canonical_client_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(
+                u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+            )),
+        },
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FaucetPolicy {
@@ -248,6 +260,7 @@ impl FaucetLedger {
         client_ip: IpAddr,
         recipient: Address,
     ) -> Result<(), PolicyError> {
+        let client_ip = canonical_client_ip(client_ip);
         let cutoff = now.saturating_sub(SECONDS_PER_DAY);
         let mut address_total = 0_u64;
         let mut total = 0_u64;
@@ -259,7 +272,7 @@ impl FaucetLedger {
                 last_address_claim =
                     Some(last_address_claim.unwrap_or(0_u64).max(record.timestamp));
             }
-            if record.client_ip == client_ip {
+            if canonical_client_ip(record.client_ip) == client_ip {
                 last_client_claim = Some(last_client_claim.unwrap_or(0_u64).max(record.timestamp));
             }
             if record.timestamp >= cutoff {
@@ -271,7 +284,7 @@ impl FaucetLedger {
                         .checked_add(record.amount)
                         .ok_or(PolicyError::AmountOverflow)?;
                 }
-                if record.client_ip == client_ip {
+                if canonical_client_ip(record.client_ip) == client_ip {
                     client_claims = client_claims
                         .checked_add(1)
                         .ok_or(PolicyError::AmountOverflow)?;
@@ -304,12 +317,13 @@ impl FaucetLedger {
         Ok(())
     }
 
-    pub fn append(&mut self, record: ClaimRecord) -> Result<(), LedgerError> {
+    pub fn append(&mut self, mut record: ClaimRecord) -> Result<(), LedgerError> {
         if self.broken {
             return Err(LedgerError::Corrupt(
                 "faucet ledger requires restart after an incomplete rollback",
             ));
         }
+        record.client_ip = canonical_client_ip(record.client_ip);
         let entry = LedgerEntry::Claim(Box::new(record.clone()));
         self.append_entry(&entry)?;
         self.records.push(record);
@@ -695,5 +709,46 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn normalizes_ipv6_subnets_and_ipv4_mapped_addresses_in_faucet_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ledger = FaucetLedger::open(directory.path().join("norm.jsonl"), policy()).unwrap();
+        let ipv6_a: IpAddr = "2001:db8:abcd:0001::1".parse().unwrap();
+        let ipv6_b: IpAddr = "2001:db8:abcd:0001::9999".parse().unwrap();
+        ledger
+            .append(ClaimRecord {
+                timestamp: 100,
+                client_ip: ipv6_a,
+                recipient: address(1),
+                amount: 100,
+                transaction_id: Hash([1; 32]),
+                delivered: true,
+                transaction: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            ledger.check(101, ipv6_b, address(2)),
+            Err(PolicyError::Cooldown { .. })
+        ));
+
+        let ipv4_mapped: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
+        let ipv4_plain: IpAddr = "203.0.113.5".parse().unwrap();
+        ledger
+            .append(ClaimRecord {
+                timestamp: 200,
+                client_ip: ipv4_mapped,
+                recipient: address(3),
+                amount: 100,
+                transaction_id: Hash([2; 32]),
+                delivered: true,
+                transaction: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            ledger.check(201, ipv4_plain, address(4)),
+            Err(PolicyError::Cooldown { .. })
+        ));
     }
 }

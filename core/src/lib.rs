@@ -207,6 +207,37 @@ pub mod nvm {
                 "segment ordering invariant violated",
             ));
         }
+        if layout.public_input_address_location().checked_add(word * 2) > Some(program_start) {
+            return Err(ViewError::InvalidMemoryLayout(
+                "public I/O address pointers overlap program segment",
+            ));
+        }
+        let image_bounds = |image: &nexus_vm::memory::MemorySegmentImage| -> Result<Option<(u32, u32)>, ViewError> {
+            if image.is_empty() {
+                return Ok(None);
+            }
+            let start = image.base();
+            if !(start as usize).is_multiple_of(nexus_vm::WORD_SIZE) {
+                return Err(ViewError::InvalidMemoryLayout(
+                    "unaligned static image segment",
+                ));
+            }
+            let len = u32::try_from(image.len_bytes()).map_err(|_| ViewError::Overflow)?;
+            let end = start.checked_add(len).ok_or(ViewError::Overflow)?;
+            if start < program_start || end > layout.program_end() {
+                return Err(ViewError::InvalidMemoryLayout(
+                    "static image segment outside program segment",
+                ));
+            }
+            Ok(Some((start, end)))
+        };
+        let rom_bounds = image_bounds(&expected_elf.rom_image)?;
+        let ram_bounds = image_bounds(&expected_elf.ram_image)?;
+        if let (Some((rom_start, rom_end)), Some((ram_start, ram_end))) = (rom_bounds, ram_bounds) {
+            if rom_start < ram_end && ram_start < rom_end {
+                return Err(ViewError::InvalidMemoryLayout("ROM and RAM images overlap"));
+            }
+        }
         if let Some((ram_start, ram_end)) = layout.static_ram_range() {
             if ram_start >= ram_end || ram_start < program_start || ram_end > layout.program_end() {
                 return Err(ViewError::InvalidMemoryLayout(
@@ -378,6 +409,42 @@ mod tests {
         .unwrap();
         assert!(matches!(
             nvm::try_view_from_expected(&output_layout, &[], 0, &[], &elf, b"ad"),
+            Err(nvm::ViewError::InvalidMemoryLayout(_))
+        ));
+
+        // Overlapping ROM and RAM images must be rejected before SideNote construction.
+        let mut overlapping_elf = elf.clone();
+        overlapping_elf.rom_image =
+            nexus_vm::memory::MemorySegmentImage::try_from_contiguous_btree(
+                &std::collections::BTreeMap::from([(layout.program_start(), 1_u32)]),
+            )
+            .unwrap();
+        overlapping_elf.ram_image =
+            nexus_vm::memory::MemorySegmentImage::try_from_contiguous_btree(
+                &std::collections::BTreeMap::from([(layout.program_start(), 2_u32)]),
+            )
+            .unwrap();
+        assert!(matches!(
+            nvm::try_view_from_expected(&layout, unaligned_input, 0, &[], &overlapping_elf, b"ad"),
+            Err(nvm::ViewError::InvalidMemoryLayout(_))
+        ));
+
+        // Static image extending into public_input must be rejected.
+        let mut out_of_bounds_elf = elf;
+        out_of_bounds_elf.ram_image =
+            nexus_vm::memory::MemorySegmentImage::try_from_contiguous_btree(
+                &std::collections::BTreeMap::from([(layout.public_input_start(), 3_u32)]),
+            )
+            .unwrap();
+        assert!(matches!(
+            nvm::try_view_from_expected(
+                &layout,
+                unaligned_input,
+                0,
+                &[],
+                &out_of_bounds_elf,
+                b"ad"
+            ),
             Err(nvm::ViewError::InvalidMemoryLayout(_))
         ));
     }
