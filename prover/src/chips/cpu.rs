@@ -1,4 +1,4 @@
-use num_traits::One;
+use num_traits::{One, Zero};
 use stwo::core::fields::m31::BaseField;
 use stwo_constraint_framework::EvalAtRow;
 
@@ -7,12 +7,14 @@ use crate::{
     chips::add_with_carries,
     column::{
         Column::{self, *},
-        PreprocessedColumn,
+        PreprocessedColumn, ProgramColumn,
     },
     components::AllLookupElements,
     extensions::ExtensionsConfig,
     trace::{
-        eval::{preprocessed_trace_eval, trace_eval, trace_eval_next_row, TraceEval},
+        eval::{
+            preprocessed_trace_eval, program_trace_eval, trace_eval, trace_eval_next_row, TraceEval,
+        },
         sidenote::SideNote,
         ProgramStep, TracesBuilder,
     },
@@ -80,9 +82,16 @@ impl MachineChip for CpuChip {
             None => {
                 // padding
                 traces.fill_columns(row_idx, true, IsPadding);
+                if row_idx > 0 && traces.column::<1>(row_idx - 1, IsPadding)[0] == BaseField::zero()
+                {
+                    traces.fill_columns(row_idx - 1, true, IsHaltingRequired);
+                }
                 return;
             }
         };
+        if row_idx == traces.num_rows() - 1 {
+            traces.fill_columns(row_idx, true, IsHaltingRequired);
+        }
 
         let step = &vm_step.step;
         let pc = step.pc;
@@ -322,17 +331,34 @@ impl MachineChip for CpuChip {
         _config: &ExtensionsConfig,
     ) {
         let [is_padding] = trace_eval!(trace_eval, IsPadding);
-        // Padding rows should not access registers
         let [next_is_padding] = trace_eval_next_row!(trace_eval, Column::IsPadding);
+        let [is_first] = preprocessed_trace_eval!(trace_eval, PreprocessedColumn::IsFirst);
+        let [is_last] = preprocessed_trace_eval!(trace_eval, PreprocessedColumn::IsLast);
+        let [is_halting_required] = trace_eval!(trace_eval, IsHaltingRequired);
+        let [require_halt] = program_trace_eval!(trace_eval, ProgramColumn::PrgRequireHalt);
 
-        // Padding cannot go from 1 to zero, unless the current line is the first
-        // TODO: consider forcing IsPadding == 0 on the first row, if we prefer to ban zero-step empty executions.
-        let [next_is_first] = preprocessed_trace_eval!(trace_eval, PreprocessedColumn::IsLast);
+        // Ban zero-step / all-padding traces: row 0 must execute an instruction.
+        eval.add_constraint(is_first * is_padding.clone());
+
+        // Padding cannot go from 1 to zero except across wraparound from the last row.
         eval.add_constraint(
-            (E::F::one() - next_is_first.clone())
+            (E::F::one() - is_last.clone())
                 * is_padding.clone()
                 * (E::F::one() - next_is_padding.clone()),
         );
+
+        // Mark the final active execution row (0->1 transition before IsLast, or active on IsLast)
+        // and enforce a halt syscall when an exit code is required.
+        let [is_halt] = trace_eval!(trace_eval, IsSysHalt);
+        let next_is_first = is_last.clone();
+        eval.add_constraint(
+            is_halting_required.clone()
+                - (E::F::one() - is_last.clone())
+                    * (E::F::one() - is_padding.clone())
+                    * next_is_padding.clone()
+                - is_last * (E::F::one() - is_padding.clone()),
+        );
+        eval.add_constraint(require_halt * is_halting_required * (E::F::one() - is_halt));
 
         // Constrain ValueAEffectiveFlag's range
         let [value_a_effective_flag] = trace_eval!(trace_eval, ValueAEffectiveFlag);

@@ -14,11 +14,14 @@ use stwo::prover::backend::simd::m31::PackedBaseField;
 use stwo_constraint_framework::{LogupTraceGenerator, Relation, RelationEntry};
 
 use crate::{
-    column::Column::{self, OpA, OpA0, OpA1_4, Reg3Address, ValueA, ValueAEffective},
+    column::{
+        Column::{self, OpA, OpA0, OpA1_4, Reg3Address, ValueA, ValueAEffective},
+        PreprocessedColumn,
+    },
     components::AllLookupElements,
     extensions::ExtensionsConfig,
     trace::{
-        eval::{trace_eval, TraceEval},
+        eval::{preprocessed_trace_eval, trace_eval, TraceEval},
         program_trace::ProgramTraces,
         sidenote::SideNote,
         FinalizedTraces, PreprocessedTraces, ProgramStep, TracesBuilder,
@@ -40,7 +43,7 @@ pub mod keccak_lookups {
     const BIT_ROTATE_TABLE_LOOKUP_SIZE: usize = 4;
     stwo_constraint_framework::relation!(BitRotateLookupElements, BIT_ROTATE_TABLE_LOOKUP_SIZE);
 
-    const EXECUTION_LOOKUP_SIZE: usize = 2;
+    const EXECUTION_LOOKUP_SIZE: usize = 4;
     stwo_constraint_framework::relation!(ExecutionLookupElements, EXECUTION_LOOKUP_SIZE);
 
     pub use state::StateLookupElements;
@@ -110,7 +113,12 @@ impl KeccakChip {
     }
 
     /// Modifies side-note timestamps for accessed memory and returns previous values.
-    fn update_state_timestamps(addr: u32, input: &[u64; 25], side_note: &mut SideNote) -> Vec<u32> {
+    fn update_state_timestamps(
+        addr: u32,
+        input: &[u64; 25],
+        clk: u32,
+        side_note: &mut SideNote,
+    ) -> Vec<u32> {
         let output = {
             let mut input = *input;
             tiny_keccak::keccakf(&mut input);
@@ -122,7 +130,7 @@ impl KeccakChip {
             let (ts, prev_val) = side_note.rw_mem_check.last_access.entry(addr).or_default();
             timestamps.push(*ts);
 
-            *ts += 1;
+            *ts = clk;
             *prev_val = byte;
         }
         timestamps
@@ -169,14 +177,16 @@ impl MachineChip for KeccakChip {
 
         let reg = step.step.instruction.op_a;
         let addr = step.regs[reg];
+        let clk = row_idx as u32 + 1;
 
         let input = Self::keccak_input_from_mem_records(addr, step);
-        let timestamps = Self::update_state_timestamps(addr, &input, side_note);
+        let timestamps = Self::update_state_timestamps(addr, &input, clk, side_note);
 
         let keccak_side_note = &mut side_note.keccak;
         keccak_side_note.inputs.push(input);
         keccak_side_note.addresses.push(addr);
         keccak_side_note.timestamps.push(timestamps);
+        keccak_side_note.clks.push(clk);
 
         traces.fill_columns(row_idx, reg as u8, Column::OpA);
         traces.fill_columns(row_idx, reg as u8, Reg3Address);
@@ -225,22 +235,25 @@ impl MachineChip for KeccakChip {
         eval.add_constraint(is_custom_keccak.clone() * instr_val[3].clone());
 
         let value_a_effective = trace_eval!(trace_eval, ValueAEffective);
-        let address = [
+        let clk = preprocessed_trace_eval!(trace_eval, PreprocessedColumn::Clk);
+        let tuple = [
             value_a_effective[0].clone() + value_a_effective[1].clone() * BaseField::from(1 << 8),
             value_a_effective[2].clone() + value_a_effective[3].clone() * BaseField::from(1 << 8),
+            clk[0].clone() + clk[1].clone() * BaseField::from(1 << 8),
+            clk[2].clone() + clk[3].clone() * BaseField::from(1 << 8),
         ];
         let execution_lookup: &keccak_lookups::ExecutionLookupElements = lookup_elements.as_ref();
         eval.add_to_relation(RelationEntry::new(
             execution_lookup,
             is_custom_keccak.into(),
-            &address,
+            &tuple,
         ));
     }
 
     fn fill_interaction_trace(
         logup_trace_gen: &mut LogupTraceGenerator,
         original_traces: &FinalizedTraces,
-        _preprocessed_trace: &PreprocessedTraces,
+        preprocessed_trace: &PreprocessedTraces,
         _program_traces: &ProgramTraces,
         lookup_elements: &AllLookupElements,
     ) {
@@ -251,17 +264,18 @@ impl MachineChip for KeccakChip {
         let is_custom_keccak = original_traces.get_base_column::<1>(Column::IsCustomKeccak)[0];
         let value_a_effective: [_; WORD_SIZE] =
             original_traces.get_base_column(Column::ValueAEffective);
+        let clk: [&_; WORD_SIZE] =
+            preprocessed_trace.get_preprocessed_base_column(PreprocessedColumn::Clk);
         let mut logup_col_gen = logup_trace_gen.new_col();
+        let shift8 = PackedBaseField::from(BaseField::from(1 << 8));
         for vec_idx in 0..is_custom_keccak.data.len() {
-            let address = [
-                value_a_effective[0].data[vec_idx]
-                    + value_a_effective[1].data[vec_idx]
-                        * PackedBaseField::from(BaseField::from(1 << 8)),
-                value_a_effective[2].data[vec_idx]
-                    + value_a_effective[3].data[vec_idx]
-                        * PackedBaseField::from(BaseField::from(1 << 8)),
+            let tuple = [
+                value_a_effective[0].data[vec_idx] + value_a_effective[1].data[vec_idx] * shift8,
+                value_a_effective[2].data[vec_idx] + value_a_effective[3].data[vec_idx] * shift8,
+                clk[0].data[vec_idx] + clk[1].data[vec_idx] * shift8,
+                clk[2].data[vec_idx] + clk[3].data[vec_idx] * shift8,
             ];
-            let denom = lookup_elements.combine(&address);
+            let denom = lookup_elements.combine(&tuple);
             logup_col_gen.write_frac(vec_idx, is_custom_keccak.data[vec_idx].into(), denom);
         }
         logup_col_gen.finalize_col();

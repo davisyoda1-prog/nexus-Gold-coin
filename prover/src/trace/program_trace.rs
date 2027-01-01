@@ -72,6 +72,11 @@ impl ProgramTracesBuilder {
             params.program_memory.initial_pc,
             ProgramColumn::PrgInitialPc,
         );
+        if !params.exit_code.is_empty() {
+            for row in 0..(1 << log_size) {
+                ret.fill_program_columns(row, true, ProgramColumn::PrgRequireHalt);
+            }
+        }
         for (
             row_idx,
             ProgramMemoryEntry {

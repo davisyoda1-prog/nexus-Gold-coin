@@ -208,6 +208,9 @@ pub enum Column {
     /// Boolean flag on whether the row is a custom keccakf instruction call.
     #[size = 1]
     IsCustomKeccak,
+    /// Boolean flag on whether the row is the final active execution step before padding or trace end.
+    #[size = 1]
+    IsHaltingRequired,
     /// Boolean flag on whether the row is a padding.
     #[size = 1]
     IsPadding,
@@ -627,6 +630,9 @@ pub enum ProgramColumn {
     /// The first program counter for finding the first executed instruction
     #[size = 4]
     PrgInitialPc,
+    /// One across the trace when execution must terminate with a halt syscall.
+    #[size = 1]
+    PrgRequireHalt,
 }
 
 // proc macro derived:

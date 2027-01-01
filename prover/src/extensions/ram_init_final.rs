@@ -39,7 +39,7 @@ pub struct RamInitFinal {
 }
 
 impl RamInitFinal {
-    const NUM_PREPROCESSED_TRACE_COLS: usize = WORD_SIZE + 4;
+    const NUM_PREPROCESSED_TRACE_COLS: usize = WORD_SIZE + 5;
     pub(super) const fn new() -> Self {
         Self { _private: () }
     }
@@ -56,7 +56,7 @@ impl FrameworkEval for RamInitFinalEval {
         self.log_size
     }
     fn max_constraint_log_degree_bound(&self) -> u32 {
-        self.log_size + 1
+        self.log_size + 2
     }
     fn evaluate<E: stwo_constraint_framework::EvalAtRow>(&self, mut eval: E) -> E {
         // Retrieve all preprocessed columns in the same order as generated
@@ -79,6 +79,9 @@ impl FrameworkEval for RamInitFinalEval {
         let preprocessed_output_value = eval.get_preprocessed_column(PreProcessedColumnId {
             id: "preprocessed_ram_init_final_output_value".to_owned(),
         });
+        let preprocessed_exit_code_flag = eval.get_preprocessed_column(PreProcessedColumnId {
+            id: "preprocessed_ram_init_final_exit_code_flag".to_owned(),
+        });
         // The byte-address of RAM initial & final states. Each row contains information about one byte of initial & final RAM states.
         let ram_init_final_addr = (0..WORD_SIZE).map(|_| eval.next_trace_mask()).collect_vec();
         // The flag indicating whether (RamInitFinalAddr, RamFinalValue, RamFinalCounter) represents a byte in the final RAM state.
@@ -87,6 +90,8 @@ impl FrameworkEval for RamInitFinalEval {
         let ram_final_value = eval.next_trace_mask();
         // The final access counter value of the RAM at address RamInitFinalAddr
         let ram_final_counter = (0..WORD_SIZE).map(|_| eval.next_trace_mask()).collect_vec();
+        // Multiplicative inverse of sum(ram_final_counter) when exit_code is written.
+        let ram_counter_inv = eval.next_trace_mask();
 
         // For each limb of the address, enforce:
         // (initial_memory_flag + public_output_flag) * (ram_init_final_addr[i] - public_ram_addr[i]) = 0
@@ -109,6 +114,15 @@ impl FrameworkEval for RamInitFinalEval {
         eval.add_constraint(
             (preprocessed_init_flag.clone() + preprocessed_output_flag)
                 * (ram_init_final_flag.clone() - E::F::one()),
+        );
+
+        // Enforce every exit-code byte was written by an executed store instruction (counter != 0).
+        let counter_sum = ram_final_counter[0].clone()
+            + ram_final_counter[1].clone()
+            + ram_final_counter[2].clone()
+            + ram_final_counter[3].clone();
+        eval.add_constraint(
+            preprocessed_exit_code_flag * (counter_sum * ram_counter_inv - E::F::one()),
         );
 
         self.constrain_add_initial_values(
@@ -457,6 +471,20 @@ impl RamInitFinal {
             public_output_value_iter.map(|value| value.into_base_fields());
         let base_column = BaseColumn::from_iter(public_output_value_iter.map(|value| value[0]));
         preprocessed_cols.push(base_column);
+
+        // Iterator for PublicExitCodeFlag: true only for exit_code rows.
+        let public_exit_code_flag_iter =
+            std::iter::repeat_n(false, program_trace_ref.init_memory.len())
+                .chain(program_trace_ref.exit_code.iter().map(|_| true))
+                .chain(std::iter::repeat_n(
+                    false,
+                    program_trace_ref.public_output.len(),
+                ))
+                .chain(std::iter::repeat_n(false, padding_length));
+        assert_eq!(public_exit_code_flag_iter.clone().count(), 1 << log_size);
+        let public_exit_code_flag_iter =
+            public_exit_code_flag_iter.map(|flag| flag.into_base_fields()[0]);
+        preprocessed_cols.push(BaseColumn::from_iter(public_exit_code_flag_iter));
         assert_eq!(preprocessed_cols.len(), Self::NUM_PREPROCESSED_TRACE_COLS);
         preprocessed_cols
     }
@@ -497,7 +525,7 @@ impl RamInitFinal {
         });
         let ram_final_values = BaseColumn::from_iter(ram_final_values);
         ret.push(ram_final_values);
-        let ram_final_counters = extended_iter.map(|entry| {
+        let ram_final_counters = extended_iter.clone().map(|entry| {
             entry.map_or_else(
                 || [BaseField::zero(); WORD_SIZE],
                 |(_address, (last_counter, _last_value))| last_counter.into_base_fields(),
@@ -508,10 +536,24 @@ impl RamInitFinal {
                 BaseColumn::from_iter(ram_final_counters.clone().map(|counter| counter[i]));
             ret.push(base_column);
         });
+        let ram_counter_invs = extended_iter.map(|entry| {
+            entry.map_or_else(
+                BaseField::zero,
+                |(_address, (last_counter, _last_value))| {
+                    let sum: u32 = last_counter.to_le_bytes().iter().map(|&b| b as u32).sum();
+                    if sum == 0 {
+                        BaseField::zero()
+                    } else {
+                        BaseField::from(sum).inverse()
+                    }
+                },
+            )
+        });
+        ret.push(BaseColumn::from_iter(ram_counter_invs));
         ret.iter().enumerate().for_each(|(i, col)| {
             assert_eq!(col.length, num_rows, "{i}th element has wrong length");
         });
-        assert!(ret.len() == 2 * WORD_SIZE + 2);
+        assert!(ret.len() == 2 * WORD_SIZE + 3);
         ret
     }
 
@@ -541,7 +583,7 @@ impl RamInitFinal {
         let ram_init_final_flag = &original_cols[WORD_SIZE];
         let _ram_final_value = &original_cols[WORD_SIZE + 1];
         let _ram_final_counter = &original_cols[WORD_SIZE + 2..WORD_SIZE + 2 + WORD_SIZE];
-        assert_eq!(original_cols.len(), WORD_SIZE + 2 + WORD_SIZE);
+        assert_eq!(original_cols.len(), WORD_SIZE + 2 + WORD_SIZE + 1);
 
         let mut logup_col_gen = logup_trace_gen.new_col();
         // Add (address, value, 0)
@@ -585,7 +627,7 @@ impl RamInitFinal {
         let ram_init_final_flag = &original_cols[WORD_SIZE];
         let ram_final_value = &original_cols[WORD_SIZE + 1];
         let ram_final_counter = &original_cols[WORD_SIZE + 2..WORD_SIZE + 2 + WORD_SIZE];
-        assert_eq!(original_cols.len(), WORD_SIZE + 2 + WORD_SIZE);
+        assert_eq!(original_cols.len(), WORD_SIZE + 2 + WORD_SIZE + 1);
 
         let mut logup_col_gen = logup_trace_gen.new_col();
         for vec_row in 0..(1 << (log_size - LOG_N_LANES)) {
@@ -626,7 +668,7 @@ impl RamInitFinal {
         let _ram_init_final_flag = &original_cols[WORD_SIZE];
         let ram_final_value = &original_cols[WORD_SIZE + 1];
         let ram_final_counter = &original_cols[WORD_SIZE + 2..WORD_SIZE + 2 + WORD_SIZE];
-        assert_eq!(original_cols.len(), WORD_SIZE + 2 + WORD_SIZE);
+        assert_eq!(original_cols.len(), WORD_SIZE + 2 + WORD_SIZE + 1);
 
         for ram_init_final_addr_byte in ram_init_final_addr.iter() {
             let mut logup_col_gen = logup_trace_gen.new_col();

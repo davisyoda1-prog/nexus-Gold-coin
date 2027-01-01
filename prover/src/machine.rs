@@ -228,12 +228,37 @@ impl<C: MachineChip + Sync> Machine<C> {
                 .chain(finalized_program_trace.clone().into_circle_evaluation()),
         );
 
-        let extension_traces: Vec<ComponentTrace> = extensions_iter
+        // Generate non-multiplicity extension traces first so components such as
+        // `RamInitFinal` and `PermutationMemoryCheck` populate range-check
+        // multiplicities before multiplicity tables are materialized, while
+        // keeping `extension_traces` aligned with `extensions_iter`.
+        let ext_items: Vec<_> = extensions_iter
             .clone()
             .zip(all_log_sizes.get(1..).unwrap_or_default())
-            .map(|(ext, log_size)| {
-                ext.generate_component_trace(*log_size, program_trace_ref, &mut prover_side_note)
-            })
+            .collect();
+        let mut extension_traces: Vec<Option<ComponentTrace>> =
+            (0..ext_items.len()).map(|_| None).collect();
+        for (idx, (ext, log_size)) in ext_items.iter().enumerate() {
+            if !ext.is_multiplicity() {
+                extension_traces[idx] = Some(ext.generate_component_trace(
+                    **log_size,
+                    program_trace_ref,
+                    &mut prover_side_note,
+                ));
+            }
+        }
+        for (idx, (ext, log_size)) in ext_items.iter().enumerate() {
+            if ext.is_multiplicity() {
+                extension_traces[idx] = Some(ext.generate_component_trace(
+                    **log_size,
+                    program_trace_ref,
+                    &mut prover_side_note,
+                ));
+            }
+        }
+        let extension_traces: Vec<ComponentTrace> = extension_traces
+            .into_iter()
+            .map(|t| t.expect("all extension traces populated"))
             .collect();
         // Handle extensions for the preprocessed trace
         for extension_trace in &extension_traces {
@@ -827,5 +852,58 @@ mod tests {
             ),
             Err(VerificationError::InvalidStructure(_))
         ));
+    }
+
+    #[test]
+    fn rejects_all_padding_and_non_halting_execution_with_exit_code() {
+        use nexus_vm::elf::ElfFile;
+        use nexus_vm::trace::k_trace;
+
+        let elf_bytes = include_bytes!("../../vm/test/fib_10.elf");
+        let elf = ElfFile::from_bytes(elf_bytes).unwrap();
+        let (view, real_trace) = k_trace(elf, &[], &[], &[], 1).unwrap();
+
+        // Adversarial trace with 0 executed steps (all padding) must fail to prove or verify.
+        let mut empty_trace = real_trace.clone();
+        empty_trace.blocks.clear();
+        let empty_res = Machine::<BaseComponent>::prove(&empty_trace, &view);
+        if let Ok(proof) = empty_res {
+            assert!(Machine::<BaseComponent>::verify(
+                proof,
+                view.get_program_memory(),
+                &[],
+                &[
+                    view.get_ro_initial_memory(),
+                    view.get_rw_initial_memory(),
+                    view.get_public_input(),
+                ]
+                .concat(),
+                view.get_exit_code(),
+                view.get_public_output(),
+            )
+            .is_err());
+        }
+
+        // Adversarial trace truncated before Exit syscall (never reaching IsSysHalt) must also fail.
+        let mut truncated_trace = real_trace;
+        truncated_trace.blocks.truncate(1);
+        truncated_trace.blocks[0].steps.truncate(1);
+        let truncated_res = Machine::<BaseComponent>::prove(&truncated_trace, &view);
+        if let Ok(proof) = truncated_res {
+            assert!(Machine::<BaseComponent>::verify(
+                proof,
+                view.get_program_memory(),
+                &[],
+                &[
+                    view.get_ro_initial_memory(),
+                    view.get_rw_initial_memory(),
+                    view.get_public_input(),
+                ]
+                .concat(),
+                view.get_exit_code(),
+                view.get_public_output(),
+            )
+            .is_err());
+        }
     }
 }
