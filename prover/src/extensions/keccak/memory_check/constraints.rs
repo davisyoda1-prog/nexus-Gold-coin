@@ -4,12 +4,15 @@ use stwo_constraint_framework::{
     preprocessed_columns::PreProcessedColumnId, EvalAtRow, RelationEntry, ORIGINAL_TRACE_IDX,
 };
 
-use crate::components::lookups::{KeccakStateLookupElements, LoadStoreLookupElements};
+use crate::components::lookups::{
+    KeccakExecutionLookupElements, KeccakStateLookupElements, LoadStoreLookupElements,
+};
 
 pub struct PermutationMemoryCheckEval<'a, E> {
     pub(crate) eval: E,
     pub(crate) state_lookup_elements: &'a KeccakStateLookupElements,
     pub(crate) memory_lookup_elements: &'a LoadStoreLookupElements,
+    pub(crate) execution_lookup_elements: &'a KeccakExecutionLookupElements,
 }
 
 impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
@@ -84,6 +87,12 @@ impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
                 &add_access,
             ));
         }
+
+        self.eval.add_to_relation(RelationEntry::new(
+            self.execution_lookup_elements,
+            (is_padding.clone() - E::F::one()).into(),
+            &addrs[..WORD_SIZE_HALVED],
+        ));
 
         for i in (0..Self::STATE_SIZE).step_by(WORD_SIZE_HALVED) {
             let addr = &addrs[i..i + WORD_SIZE_HALVED];

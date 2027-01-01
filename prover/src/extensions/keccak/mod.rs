@@ -36,12 +36,14 @@ pub const fn keccak_extensions() -> &'static [ExtensionComponent] {
 mod tests {
     use crate::{
         chips::{custom::KeccakChip, LoadStoreChip},
+        column::Column,
         components::AllLookupElements,
         extensions::{ComponentTrace, ExtensionsConfig},
         machine::{BaseComponent, Machine},
         trace::{
-            program_trace::{ProgramTraceRef, ProgramTracesBuilder},
+            program_trace::{ProgramTraceRef, ProgramTraces, ProgramTracesBuilder},
             sidenote::SideNote,
+            FinalizedTraces, PreprocessedTraces, ProgramStep, TracesBuilder,
         },
         traits::MachineChip,
     };
@@ -52,6 +54,7 @@ mod tests {
     };
     use rand::{RngCore, SeedableRng};
     use rand_chacha::ChaCha12Rng;
+    use stwo::core::channel::Channel;
     use stwo::{
         core::{
             channel::Blake2sChannel, pcs::PcsConfig, poly::circle::CanonicCoset,
@@ -64,7 +67,8 @@ mod tests {
         },
     };
     use stwo_constraint_framework::{
-        TraceLocationAllocator, ORIGINAL_TRACE_IDX, PREPROCESSED_TRACE_IDX,
+        EvalAtRow, LogupTraceGenerator, TraceLocationAllocator, ORIGINAL_TRACE_IDX,
+        PREPROCESSED_TRACE_IDX,
     };
 
     use super::keccak_extensions;
@@ -185,6 +189,93 @@ mod tests {
             commitment_scheme,
         )
         .expect("prove failed");
+    }
+
+    struct ForgedKeccakSelector;
+
+    impl MachineChip for ForgedKeccakSelector {
+        fn fill_main_trace(
+            traces: &mut TracesBuilder,
+            row_idx: usize,
+            vm_step: &Option<ProgramStep>,
+            side_note: &mut SideNote,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::fill_main_trace(traces, row_idx, vm_step, side_note, config);
+            if row_idx == 0 && vm_step.is_some() {
+                traces.fill_columns(row_idx, false, Column::IsAdd);
+                traces.fill_columns(row_idx, true, Column::IsCustomKeccak);
+            }
+        }
+
+        fn add_constraints<E: EvalAtRow>(
+            eval: &mut E,
+            trace_eval: &crate::trace::eval::TraceEval<E>,
+            lookup_elements: &AllLookupElements,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::add_constraints(eval, trace_eval, lookup_elements, config);
+        }
+
+        fn fill_interaction_trace(
+            logup_trace_gen: &mut LogupTraceGenerator,
+            original_traces: &FinalizedTraces,
+            preprocessed_trace: &PreprocessedTraces,
+            program_traces: &ProgramTraces,
+            lookup_elements: &AllLookupElements,
+        ) {
+            BaseComponent::fill_interaction_trace(
+                logup_trace_gen,
+                original_traces,
+                preprocessed_trace,
+                program_traces,
+                lookup_elements,
+            );
+        }
+
+        fn draw_lookup_elements(
+            lookup_elements: &mut AllLookupElements,
+            channel: &mut impl Channel,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::draw_lookup_elements(lookup_elements, channel, config);
+        }
+    }
+
+    #[test]
+    fn reject_custom_keccak_selector_on_builtin_opcode() {
+        use nexus_vm::riscv::BasicBlock;
+
+        let instructions = vec![Instruction::new_ir(
+            Opcode::from(BuiltinOpcode::ADD),
+            1,
+            0,
+            0,
+        )];
+        let basic_block = vec![BasicBlock::new(instructions)];
+        let (view, trace) = k_trace_direct(&basic_block, 1).expect("error generating trace");
+        let proof = Machine::<ForgedKeccakSelector>::prove_with_extensions(
+            keccak_extensions(),
+            &trace,
+            &view,
+        )
+        .unwrap();
+
+        assert!(Machine::<ForgedKeccakSelector>::verify_with_extensions(
+            keccak_extensions(),
+            proof,
+            view.get_program_memory(),
+            &[],
+            &[
+                view.get_public_input(),
+                view.get_ro_initial_memory(),
+                view.get_rw_initial_memory(),
+            ]
+            .concat(),
+            view.get_exit_code(),
+            view.get_public_output(),
+        )
+        .is_err());
     }
 
     #[test]

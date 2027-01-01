@@ -396,6 +396,7 @@ impl VirtualColumn<1> for Reg3Accessed {
         let [is_type_u] = IsTypeU::read_from_traces_builder(traces, row_idx);
         let [is_type_j] = IsTypeJ::read_from_traces_builder(traces, row_idx);
         let [is_type_sys] = IsTypeSys::read_from_traces_builder(traces, row_idx);
+        let [is_custom_keccak] = traces.column(row_idx, IsCustomKeccak);
         let [is_sys_priv_input] = traces.column(row_idx, Column::IsSysPrivInput);
         let [is_sys_heap_reset] = traces.column(row_idx, Column::IsSysHeapReset);
         let [is_sys_stack_reset] = traces.column(row_idx, Column::IsSysStackReset);
@@ -406,6 +407,7 @@ impl VirtualColumn<1> for Reg3Accessed {
             + is_type_i
             + is_type_u
             + is_type_j
+            + is_custom_keccak
             + is_type_sys * (is_sys_priv_input + is_sys_heap_reset + is_sys_stack_reset);
         [ret]
     }
@@ -420,6 +422,7 @@ impl VirtualColumn<1> for Reg3Accessed {
         let is_type_u = IsTypeU::read_from_finalized_traces(traces, vec_idx)[0];
         let is_type_j = IsTypeJ::read_from_finalized_traces(traces, vec_idx)[0];
         let is_type_sys = IsTypeSys::read_from_finalized_traces(traces, vec_idx)[0];
+        let is_custom_keccak = traces.get_base_column::<1>(IsCustomKeccak)[0].data[vec_idx];
         let is_sys_priv_input =
             traces.get_base_column::<1>(Column::IsSysPrivInput)[0].data[vec_idx];
         let is_sys_heap_reset =
@@ -432,6 +435,7 @@ impl VirtualColumn<1> for Reg3Accessed {
             + is_type_i
             + is_type_u
             + is_type_j
+            + is_custom_keccak
             + is_type_sys * (is_sys_priv_input + is_sys_heap_reset + is_sys_stack_reset);
         [ret]
     }
@@ -443,6 +447,7 @@ impl VirtualColumn<1> for Reg3Accessed {
         let [is_type_u] = IsTypeU::eval(trace_eval);
         let [is_type_j] = IsTypeJ::eval(trace_eval);
         let [is_type_sys] = IsTypeSys::eval(trace_eval);
+        let [is_custom_keccak] = trace_eval!(trace_eval, IsCustomKeccak);
         let [is_sys_priv_input] = trace_eval!(trace_eval, Column::IsSysPrivInput);
         let [is_sys_heap_reset] = trace_eval!(trace_eval, Column::IsSysHeapReset);
         let [is_sys_stack_reset] = trace_eval!(trace_eval, Column::IsSysStackReset);
@@ -452,6 +457,7 @@ impl VirtualColumn<1> for Reg3Accessed {
             + is_type_i
             + is_type_u
             + is_type_j
+            + is_custom_keccak
             + is_type_sys * (is_sys_priv_input + is_sys_heap_reset + is_sys_stack_reset);
         [ret]
     }

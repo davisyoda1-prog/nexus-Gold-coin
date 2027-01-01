@@ -20,7 +20,9 @@ use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use super::PermutationMemoryCheckEval;
 use crate::{
-    components::lookups::{KeccakStateLookupElements, LoadStoreLookupElements},
+    components::lookups::{
+        KeccakExecutionLookupElements, KeccakStateLookupElements, LoadStoreLookupElements,
+    },
     extensions::ComponentTrace,
     trace::sidenote::SideNote,
 };
@@ -131,6 +133,7 @@ impl MemoryCheckLogUpGenerator<'_> {
         &self,
         state_lookup_elements: &KeccakStateLookupElements,
         memory_lookup_elements: &LoadStoreLookupElements,
+        execution_lookup_elements: &KeccakExecutionLookupElements,
     ) -> (
         ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
         SecureField,
@@ -171,7 +174,26 @@ impl MemoryCheckLogUpGenerator<'_> {
             next_ts,
             is_padding,
         );
+        self.execution_logup_gen(logup_gen, execution_lookup_elements, addrs, is_padding);
         logup_gen.finalize_last()
+    }
+
+    fn execution_logup_gen(
+        &self,
+        logup_gen: &mut LogupTraceGenerator,
+        lookup_elements: &KeccakExecutionLookupElements,
+        addrs: &[BaseColumn],
+        is_padding: &BaseColumn,
+    ) {
+        let mut logup_col_gen = logup_gen.new_col();
+        for vec_idx in 0..(1 << (self.component_trace.log_size - LOG_N_LANES)) {
+            let tuple = [addrs[0].data[vec_idx], addrs[1].data[vec_idx]];
+            let denom = lookup_elements.combine(&tuple);
+            let numerator: PackedSecureField =
+                (is_padding.data[vec_idx] - PackedBaseField::from(BaseField::from(1))).into();
+            logup_col_gen.write_frac(vec_idx, numerator, denom);
+        }
+        logup_col_gen.finalize_col();
     }
 
     fn state_logup_gen(
