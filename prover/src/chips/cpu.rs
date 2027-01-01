@@ -487,11 +487,15 @@ impl MachineChip for CpuChip {
 
         // type S and type B access registers in similar ways
         let is_type_b_s = is_type_b + is_type_s;
+        let [is_custom_keccak] = trace_eval!(trace_eval, IsCustomKeccak);
 
         // Constraint reg{1,2,3}_address uniquely for type B and type S instructions
         eval.add_constraint(is_type_b_s.clone() * (op_b.clone() - reg1_address.clone()));
         // Always using reg3 for ValueA and OpA, even when it's not the destination; this simplifies the register memory checking.
-        eval.add_constraint(is_type_b_s.clone() * (op_a.clone() - reg3_address.clone()));
+        eval.add_constraint(
+            (is_type_b_s.clone() + is_custom_keccak.clone())
+                * (op_a.clone() - reg3_address.clone()),
+        );
 
         let reg3_val_prev = trace_eval!(trace_eval, Column::Reg3ValPrev);
         let value_a = trace_eval!(trace_eval, Column::ValueA);
@@ -505,6 +509,12 @@ impl MachineChip for CpuChip {
                         + reg3_val_prev[limb_idx + 1].clone() * BaseField::from(1 << 8)
                         - value_a[limb_idx].clone()
                         - value_a[limb_idx + 1].clone() * BaseField::from(1 << 8)),
+            );
+        }
+        for limb_idx in 0..WORD_SIZE {
+            eval.add_constraint(
+                is_custom_keccak.clone()
+                    * (reg3_val_prev[limb_idx].clone() - value_a[limb_idx].clone()),
             );
         }
 
