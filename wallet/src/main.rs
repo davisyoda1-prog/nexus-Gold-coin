@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{path::PathBuf, str::FromStr};
 
 use clap::{Parser, Subcommand};

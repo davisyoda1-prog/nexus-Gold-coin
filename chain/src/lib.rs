@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Consensus primitives for a local Nexus proof-of-useful-work chain.
 
 use std::{

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Encrypted local key storage and transaction helpers for Nexus Gold.
 
 use std::{
@@ -119,13 +121,15 @@ impl EncryptedWallet {
                 "invalid hybrid secret-key length".into(),
             ));
         }
-        let ed25519_seed = plaintext[..32]
+        let mut ed25519_seed: [u8; 32] = plaintext[..32]
             .try_into()
             .map_err(|_| WalletError::InvalidFile("invalid Ed25519 seed length".into()))?;
-        let ml_dsa_65_seed = plaintext[32..]
+        let mut ml_dsa_65_seed: [u8; 32] = plaintext[32..]
             .try_into()
             .map_err(|_| WalletError::InvalidFile("invalid ML-DSA-65 seed length".into()))?;
         let signing_key = HybridSigningKey::from_seeds(ed25519_seed, ml_dsa_65_seed);
+        ed25519_seed.zeroize();
+        ml_dsa_65_seed.zeroize();
         let derived_public_key = signing_key.public_key();
         if derived_public_key.ed25519 != ed25519_public_key
             || derived_public_key.ml_dsa_65 != ml_dsa_65_public_key

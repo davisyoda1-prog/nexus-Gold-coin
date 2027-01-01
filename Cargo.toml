@@ -83,6 +83,7 @@ lto = "thin"
 [profile.release]
 codegen-units = 1
 lto = true
+overflow-checks = true
 
 [profile.bench]
 inherits = "release"

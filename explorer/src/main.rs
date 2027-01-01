@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     fs,
     net::{IpAddr, SocketAddr},
@@ -89,6 +91,7 @@ struct AppState {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ClaimRequest {
     address: String,
 }
@@ -177,6 +180,7 @@ async fn node_status(State(state): State<AppState>) -> Result<Response, ApiError
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobsQuery {
     offset: Option<usize>,
     limit: Option<usize>,
@@ -807,6 +811,24 @@ mod tests {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+
+        let unknown_claim = client
+            .post(format!("{base}/api/faucet/claim"))
+            .json(&serde_json::json!({
+                "address": "ab".repeat(32),
+                "unexpected": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown_claim.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let unknown_jobs_query = client
+            .get(format!("{base}/api/jobs?offset=0&limit=10&unexpected=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown_jobs_query.status(), StatusCode::BAD_REQUEST);
 
         server.abort();
     }

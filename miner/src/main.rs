@@ -24,6 +24,9 @@ use tokio::{task, time};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 mod sandbox;
 
 #[derive(Parser)]
@@ -362,7 +365,12 @@ impl Miner {
             max_memory_bytes: self.config.max_prove_memory_bytes,
         };
         let max_prove_duration = Duration::from_secs(self.config.max_prove_seconds);
-        let claim = match run_bounded_prover(payload, max_prove_duration).await {
+        let tip_watch = Some(TipWatch {
+            client: self.client.clone(),
+            node_url: self.node_url.clone(),
+            expected_tip: status.tip,
+        });
+        let claim = match run_bounded_prover(payload, max_prove_duration, tip_watch).await {
             Ok(claim) => claim,
             Err(error) => {
                 self.defer(job.id);
@@ -511,6 +519,26 @@ impl Drop for CancelOnDrop {
     }
 }
 
+struct TipWatch {
+    client: Client,
+    node_url: String,
+    expected_tip: Hash,
+}
+
+fn kill_worker_process(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                let _ = libc::killpg(pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn read_bounded_stream<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, std::io::Error> {
     let mut output = Vec::new();
     let mut chunk = [0_u8; 8192];
@@ -542,12 +570,38 @@ fn read_bounded_stream<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, 
 async fn run_bounded_prover(
     payload: WorkerPayload,
     timeout: Duration,
+    tip_watch: Option<TipWatch>,
 ) -> Result<WorkClaim, MinerError> {
     let exe = env::current_exe()?;
     let input = serde_json::to_vec(&payload)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
+    let tip_watcher = tip_watch.map(|watch| {
+        let cancel_flag = Arc::clone(&cancelled);
+        tokio::spawn(async move {
+            let mut interval = time::interval(Duration::from_secs(2));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(status) = get_json::<StatusResponse>(
+                    &watch.client,
+                    &format!("{}/v1/status", watch.node_url),
+                    MAX_STATUS_RESPONSE_BYTES,
+                )
+                .await
+                {
+                    if status.tip != watch.expected_tip {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        })
+    });
     let mut handle = task::spawn_blocking(move || -> Result<WorkClaim, MinerError> {
         let sandbox_dir = sandbox::SandboxWorkdir::create_read_only();
         let mut command = Command::new(exe);
@@ -560,6 +614,15 @@ async fn run_bounded_prover(
             .stderr(Stdio::piped());
         if let Some(rayon_threads) = env::var_os("RAYON_NUM_THREADS") {
             command.env("RAYON_NUM_THREADS", rayon_threads);
+        }
+        #[cfg(unix)]
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
         let mut child = command.spawn()?;
         let stdout_handle = child.stdout.take().map(|out| {
@@ -574,8 +637,7 @@ async fn run_bounded_prover(
         let deadline = Instant::now() + timeout;
         loop {
             if worker_cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_worker_process(&mut child);
                 if let Some(handle) = stdout_handle {
                     let _ = handle.join();
                 }
@@ -614,7 +676,7 @@ async fn run_bounded_prover(
             }
         }
     });
-    match time::timeout(timeout + Duration::from_secs(2), &mut handle).await {
+    let outcome = match time::timeout(timeout + Duration::from_secs(2), &mut handle).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Err(MinerError::Task(error.to_string())),
         Err(_) => {
@@ -625,7 +687,11 @@ async fn run_bounded_prover(
                 timeout.as_secs()
             )))
         }
+    };
+    if let Some(watcher) = tip_watcher {
+        watcher.abort();
     }
+    outcome
 }
 
 fn run_prove_worker() -> Result<(), Box<dyn std::error::Error>> {
