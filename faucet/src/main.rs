@@ -107,6 +107,7 @@ struct Runtime {
     signing_key: HybridSigningKey,
     ledger: FaucetLedger,
     confirmed_tip_cache: std::collections::BTreeMap<Hash, (Hash, u64)>,
+    reconcile_cursor: usize,
 }
 
 impl Runtime {
@@ -115,6 +116,7 @@ impl Runtime {
             signing_key,
             ledger,
             confirmed_tip_cache: std::collections::BTreeMap::new(),
+            reconcile_cursor: 0,
         }
     }
 }
@@ -439,8 +441,13 @@ async fn reconcile_pending_payouts(
         .error_for_status()?
         .json()
         .await?;
+    let pending_len = pending.len();
+    let start = runtime.reconcile_cursor % pending_len;
     let mut lookups = 0usize;
-    for record in pending {
+    let mut checked = 0usize;
+    for offset in 0..pending_len {
+        let index = (start + offset) % pending_len;
+        let record = &pending[index];
         if node_status.tip != Hash::default() {
             if let Some(&(observed_tip, confirmed_height)) =
                 runtime.confirmed_tip_cache.get(&record.transaction_id)
@@ -450,14 +457,19 @@ async fn reconcile_pending_payouts(
                         runtime.ledger.mark_delivered(record.transaction_id)?;
                         runtime.confirmed_tip_cache.remove(&record.transaction_id);
                     }
+                    checked += 1;
                     continue;
                 }
             }
         }
         if lookups >= MAX_RECONCILE_LOOKUPS_PER_TICK {
-            break;
+            runtime.reconcile_cursor = index;
+            return Err(ApiError::unavailable(
+                "faucet payout reconciliation is in progress across pending claims; retry shortly",
+            ));
         }
         lookups += 1;
+        checked += 1;
         let tx_status: TransactionStatusResponse = client
             .get(format!(
                 "{node}/v1/transactions/{}/status",
@@ -496,7 +508,7 @@ async fn reconcile_pending_payouts(
                 if account.confirmed_balance < required {
                     return Err(ApiError::unavailable("faucet reserve protection is active"));
                 }
-                let Some(transaction) = record.transaction else {
+                let Some(transaction) = record.transaction.clone() else {
                     continue;
                 };
                 if transaction.nonce() >= account.confirmed_next_nonce {
@@ -545,6 +557,9 @@ async fn reconcile_pending_payouts(
                 ));
             }
         }
+    }
+    if checked == pending_len {
+        runtime.reconcile_cursor = 0;
     }
     Ok(())
 }
@@ -1273,6 +1288,101 @@ mod tests {
             .unwrap();
             assert!(runtime.ledger.pending_payouts().is_empty());
         }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_rotates_cursor_fairly_and_blocks_until_all_pending_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_id = Hash([9; 32]);
+        let genesis_hash = Hash([10; 32]);
+        let (node_url, mock, task) = start_mock_node(chain_id, genesis_hash).await;
+        let (signing_key, ledger_path, policy) = test_faucet_runtime(dir.path(), 5);
+        let mut ledger = FaucetLedger::open(&ledger_path, policy).unwrap();
+
+        let total = MAX_RECONCILE_LOOKUPS_PER_TICK + 2;
+        let mut tx_ids = Vec::with_capacity(total);
+        for nonce in 0..total {
+            let recipient = Address([nonce as u8 + 20; 32]);
+            let tx = Transaction::signed_transfer(
+                &signing_key,
+                chain_id,
+                genesis_hash,
+                recipient,
+                policy.claim_amount,
+                10,
+                nonce as u64,
+            )
+            .unwrap();
+            let tx_id = tx.id().unwrap();
+            tx_ids.push(tx_id);
+            ledger
+                .append(ClaimRecord {
+                    timestamp: 100 + nonce as u64,
+                    client_ip: "203.0.113.50".parse().unwrap(),
+                    recipient,
+                    amount: policy.claim_amount,
+                    transaction_id: tx_id,
+                    delivered: false,
+                    transaction: Some(tx),
+                })
+                .unwrap();
+            // First 24 payouts are confirmed (unfinalized); the last 2 are dropped/unknown.
+            if nonce < MAX_RECONCILE_LOOKUPS_PER_TICK {
+                mock.tx_statuses
+                    .lock()
+                    .await
+                    .insert(tx_id, ("confirmed".into(), Some(2)));
+            }
+        }
+        *mock.finalized_height.lock().await = 1;
+        *mock.confirmed_next_nonce.lock().await = MAX_RECONCILE_LOOKUPS_PER_TICK as u64;
+
+        let mut runtime = Runtime::new(signing_key, ledger);
+        let client = reqwest::Client::new();
+
+        // Pass 1 hits the 24-lookup cap on confirmed payouts and must return 503 (not Ok(())),
+        // advancing reconcile_cursor to index 24.
+        let err = reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("in progress"));
+        assert_eq!(runtime.reconcile_cursor, MAX_RECONCILE_LOOKUPS_PER_TICK);
+        assert!(mock.submitted.lock().await.is_empty());
+
+        // Simulate tip change (so cache is invalidated) and run Pass 2:
+        // Pass 2 starts at cursor=24 and immediately recovers the dropped 25th payout.
+        *mock.tip.lock().await = Hash([22; 32]);
+        let err2 = reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err2.message.contains("resubmitted"));
+        let submitted = mock.submitted.lock().await;
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(
+            submitted[0].id().unwrap(),
+            tx_ids[MAX_RECONCILE_LOOKUPS_PER_TICK]
+        );
         task.abort();
     }
 }

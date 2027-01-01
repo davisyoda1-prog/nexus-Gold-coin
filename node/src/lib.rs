@@ -2289,7 +2289,6 @@ async fn account_pending(
             .filter(|tx| tx.sender() == parsed)
             .count() as u64;
         let finalized_next_nonce = confirmed_next_nonce.saturating_sub(unfinalized_tx_count);
-        drop(chain);
         let transactions = query_node.lock_transactions()?;
         let mut pending_nonces: Vec<u64> = transactions
             .values()
@@ -2335,7 +2334,6 @@ async fn transaction_by_id(
                 }
             }
         }
-        drop(chain);
         let transactions = query_node.lock_transactions()?;
         Ok(transactions.get(&id).cloned())
     })
@@ -2366,7 +2364,6 @@ async fn transaction_status(
                 height: Some(height),
             });
         }
-        drop(chain);
         let transactions = query_node.lock_transactions()?;
         let status = if transactions.contains_key(&id) {
             "pending".to_owned()
@@ -5697,7 +5694,7 @@ mod tests {
                 .insert(id, large_job)
                 .unwrap();
         }
-        let Json(resp) = mempool(State(node), Query(MempoolQuery { limit: Some(10) }))
+        let Json(resp) = mempool(State(node.clone()), Query(MempoolQuery { limit: Some(10) }))
             .await
             .unwrap();
         let encoded_len = serde_json::to_vec(&resp).unwrap().len();
@@ -5706,5 +5703,28 @@ mod tests {
             "mempool JSON {encoded_len} exceeded {MAX_MEMPOOL_RESPONSE_BYTES}"
         );
         assert!(resp.transactions.len() < 3);
+
+        // Verify pending account & transaction lookup handlers report consistent pending state.
+        let pending_id = resp.transactions[0].id().unwrap();
+        let Json(pending_acct) = account_pending(
+            State(node.clone()),
+            AxumPath(hex::encode(Address::from(&owner).0)),
+        )
+        .await
+        .unwrap();
+        assert!(pending_acct.has_pending_transactions);
+        assert_eq!(pending_acct.confirmed_next_nonce, 0);
+        assert_eq!(pending_acct.next_available_nonce, 3);
+
+        let Json(tx_status) =
+            transaction_status(State(node.clone()), AxumPath(hex::encode(pending_id.0)))
+                .await
+                .unwrap();
+        assert_eq!(tx_status.status, "pending");
+        assert!(
+            transaction_by_id(State(node), AxumPath(hex::encode(pending_id.0)))
+                .await
+                .is_ok()
+        );
     }
 }

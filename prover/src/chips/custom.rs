@@ -9,16 +9,19 @@ use nexus_vm::{
     WORD_SIZE,
 };
 use num_traits::One;
-use stwo::core::channel::Channel;
+use stwo::core::{channel::Channel, fields::m31::BaseField};
+use stwo::prover::backend::simd::m31::PackedBaseField;
+use stwo_constraint_framework::{LogupTraceGenerator, Relation, RelationEntry};
 
 use crate::{
-    column::Column,
+    column::Column::{self, OpA, OpA0, OpA1_4, Reg3Address, ValueA, ValueAEffective},
     components::AllLookupElements,
     extensions::ExtensionsConfig,
     trace::{
         eval::{trace_eval, TraceEval},
+        program_trace::ProgramTraces,
         sidenote::SideNote,
-        ProgramStep, TracesBuilder,
+        FinalizedTraces, PreprocessedTraces, ProgramStep, TracesBuilder,
     },
     traits::MachineChip,
 };
@@ -36,6 +39,9 @@ pub mod keccak_lookups {
 
     const BIT_ROTATE_TABLE_LOOKUP_SIZE: usize = 4;
     stwo_constraint_framework::relation!(BitRotateLookupElements, BIT_ROTATE_TABLE_LOOKUP_SIZE);
+
+    const EXECUTION_LOOKUP_SIZE: usize = 2;
+    stwo_constraint_framework::relation!(ExecutionLookupElements, EXECUTION_LOOKUP_SIZE);
 
     pub use state::StateLookupElements;
     mod state {
@@ -136,6 +142,7 @@ impl MachineChip for KeccakChip {
         lookup_elements.insert(keccak_lookups::BitNotAndLookupElements::draw(channel));
         lookup_elements.insert(keccak_lookups::StateLookupElements::draw(channel));
         lookup_elements.insert(keccak_lookups::BitRotateLookupElements::draw(channel));
+        lookup_elements.insert(keccak_lookups::ExecutionLookupElements::draw(channel));
     }
 
     fn fill_main_trace(
@@ -172,13 +179,17 @@ impl MachineChip for KeccakChip {
         keccak_side_note.timestamps.push(timestamps);
 
         traces.fill_columns(row_idx, reg as u8, Column::OpA);
+        traces.fill_columns(row_idx, reg as u8, Reg3Address);
+        traces.fill_columns(row_idx, step.regs[reg].to_le_bytes(), ValueA);
+        traces.fill_columns(row_idx, reg as u8 & 1, OpA0);
+        traces.fill_columns(row_idx, (reg as u8 >> 1) & 0xF, OpA1_4);
         traces.fill_columns(row_idx, true, Column::IsCustomKeccak);
     }
 
     fn add_constraints<E: stwo_constraint_framework::EvalAtRow>(
         eval: &mut E,
         trace_eval: &TraceEval<E>,
-        _lookup_elements: &AllLookupElements,
+        lookup_elements: &AllLookupElements,
         config: &ExtensionsConfig,
     ) {
         let [is_custom_keccak] = trace_eval!(trace_eval, Column::IsCustomKeccak);
@@ -192,6 +203,67 @@ impl MachineChip for KeccakChip {
         }
 
         eval.add_constraint(is_custom_keccak.clone() * (E::F::one() - is_custom_keccak.clone()));
-        // TODO: constrain instruction decoding and register access.
+        let [op_a] = trace_eval!(trace_eval, OpA);
+        let [op_a0] = trace_eval!(trace_eval, OpA0);
+        let [op_a1_4] = trace_eval!(trace_eval, OpA1_4);
+        let instr_val = trace_eval!(trace_eval, Column::InstrVal);
+        eval.add_constraint(
+            is_custom_keccak.clone()
+                * (op_a.clone() - op_a0.clone() - op_a1_4.clone() * BaseField::from(2)),
+        );
+        eval.add_constraint(
+            is_custom_keccak.clone() * op_a0.clone() * (E::F::one() - op_a0.clone()),
+        );
+        eval.add_constraint(
+            is_custom_keccak.clone()
+                * (instr_val[0].clone() - E::F::from(BaseField::from(KECCAKF_OPCODE as u32))),
+        );
+        eval.add_constraint(
+            is_custom_keccak.clone() * (instr_val[1].clone() - op_a0 * BaseField::from(1 << 7)),
+        );
+        eval.add_constraint(is_custom_keccak.clone() * (instr_val[2].clone() - op_a1_4));
+        eval.add_constraint(is_custom_keccak.clone() * instr_val[3].clone());
+
+        let value_a_effective = trace_eval!(trace_eval, ValueAEffective);
+        let address = [
+            value_a_effective[0].clone() + value_a_effective[1].clone() * BaseField::from(1 << 8),
+            value_a_effective[2].clone() + value_a_effective[3].clone() * BaseField::from(1 << 8),
+        ];
+        let execution_lookup: &keccak_lookups::ExecutionLookupElements = lookup_elements.as_ref();
+        eval.add_to_relation(RelationEntry::new(
+            execution_lookup,
+            is_custom_keccak.into(),
+            &address,
+        ));
+    }
+
+    fn fill_interaction_trace(
+        logup_trace_gen: &mut LogupTraceGenerator,
+        original_traces: &FinalizedTraces,
+        _preprocessed_trace: &PreprocessedTraces,
+        _program_traces: &ProgramTraces,
+        lookup_elements: &AllLookupElements,
+    ) {
+        if !lookup_elements.contains::<keccak_lookups::ExecutionLookupElements>() {
+            return;
+        }
+        let lookup_elements: &keccak_lookups::ExecutionLookupElements = lookup_elements.as_ref();
+        let is_custom_keccak = original_traces.get_base_column::<1>(Column::IsCustomKeccak)[0];
+        let value_a_effective: [_; WORD_SIZE] =
+            original_traces.get_base_column(Column::ValueAEffective);
+        let mut logup_col_gen = logup_trace_gen.new_col();
+        for vec_idx in 0..is_custom_keccak.data.len() {
+            let address = [
+                value_a_effective[0].data[vec_idx]
+                    + value_a_effective[1].data[vec_idx]
+                        * PackedBaseField::from(BaseField::from(1 << 8)),
+                value_a_effective[2].data[vec_idx]
+                    + value_a_effective[3].data[vec_idx]
+                        * PackedBaseField::from(BaseField::from(1 << 8)),
+            ];
+            let denom = lookup_elements.combine(&address);
+            logup_col_gen.write_frac(vec_idx, is_custom_keccak.data[vec_idx].into(), denom);
+        }
+        logup_col_gen.finalize_col();
     }
 }
