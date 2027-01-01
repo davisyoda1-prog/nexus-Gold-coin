@@ -566,6 +566,11 @@ tbody tr:last-child td {
   color: var(--muted);
 }
 
+.tool-card input {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
 .tool-output {
   min-height: 1.5rem;
   font-size: 0.88rem;

@@ -2673,7 +2673,8 @@ async fn submit_transaction(
     let is_job = matches!(&transaction, Transaction::PublishJob { .. });
     let operation = move || {
         let id = transaction.id()?;
-        {
+        let (chain_snapshot, precheck_nonce, precheck_balance) = {
+            let chain = query_node.lock_chain()?;
             let transactions = query_node.lock_transactions()?;
             if transactions.contains_key(&id) {
                 return Ok(InsertOutcome::Duplicate(id));
@@ -2681,24 +2682,25 @@ async fn submit_transaction(
             if transactions.has_pending_nonce_conflict(id, &transaction) {
                 return Ok(InsertOutcome::Conflict);
             }
+            let (expected_nonce, available) =
+                pending_nonce_and_balance(&chain, &transactions, transaction.sender())?;
+            (chain.clone(), expected_nonce, available)
+        };
+        // Validate signature, chain/genesis bindings, confirmed/pending nonce & balance,
+        // and bounded job ELF/RAM limits outside the canonical chain mutex.
+        if let Err(error) = chain_snapshot.validate_transaction_signature_and_economics(
+            &transaction,
+            precheck_nonce,
+            precheck_balance,
+        ) {
+            query_node
+                .inner
+                .metrics
+                .rejected_transactions
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error.into());
         }
-        let chain_snapshot = query_node.lock_chain()?.clone();
-        // Validate signatures, chain/genesis bindings, economics, and job ELF/RAM limits
-        // against a pointer-shared chain snapshot outside the canonical chain mutex.
         if let Transaction::PublishJob { payload, .. } = &transaction {
-            let auth = chain_snapshot.validate_transaction_signature_and_economics(
-                &transaction,
-                transaction.nonce(),
-                chain_snapshot.balance(transaction.sender()),
-            );
-            if let Err(error) = auth {
-                query_node
-                    .inner
-                    .metrics
-                    .rejected_transactions
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(error.into());
-            }
             if !payload.job.program.is_empty() {
                 if let Err(error) = chain_snapshot.validate_job_if_publish(&transaction) {
                     query_node
@@ -2709,17 +2711,6 @@ async fn submit_transaction(
                     return Err(error.into());
                 }
             }
-        } else if let Err(error) = chain_snapshot.validate_transaction_signature_and_economics(
-            &transaction,
-            transaction.nonce(),
-            chain_snapshot.balance(transaction.sender()),
-        ) {
-            query_node
-                .inner
-                .metrics
-                .rejected_transactions
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(error.into());
         }
 
         let chain = query_node.lock_chain()?;
@@ -2802,12 +2793,11 @@ fn validate_pending_nonce_chain(
     validate_pending_nonce_chain_state_only(chain, transactions, candidate)
 }
 
-fn validate_pending_nonce_chain_state_only(
+fn pending_nonce_and_balance(
     chain: &Chain<NexusProofVerifier>,
     transactions: &TransactionPool,
-    candidate: &Transaction,
-) -> Result<(), ChainError> {
-    let sender = candidate.sender();
+    sender: Address,
+) -> Result<(u64, u64), ChainError> {
     let mut expected_nonce = chain.next_nonce(sender);
     let mut available = chain.balance(sender);
     let mut sender_txs: Vec<_> = transactions
@@ -2829,6 +2819,16 @@ fn validate_pending_nonce_chain_state_only(
             .checked_add(1)
             .ok_or(ChainError::AmountOverflow)?;
     }
+    Ok((expected_nonce, available))
+}
+
+fn validate_pending_nonce_chain_state_only(
+    chain: &Chain<NexusProofVerifier>,
+    transactions: &TransactionPool,
+    candidate: &Transaction,
+) -> Result<(), ChainError> {
+    let (expected_nonce, available) =
+        pending_nonce_and_balance(chain, transactions, candidate.sender())?;
     chain.validate_transaction_state_only(candidate, expected_nonce, available)
 }
 
@@ -2953,14 +2953,15 @@ async fn mempool(
     let query_node = node.clone();
     let response = run_blocking(&node, move || {
         let mut transactions = Vec::new();
-        let mut used_bytes = 0usize;
+        let mut used_bytes = 64usize;
         {
             let pool = query_node.lock_transactions()?;
             for entry in pool.entries.values().take(limit) {
-                if used_bytes.saturating_add(entry.bytes) > MAX_MEMPOOL_RESPONSE_BYTES {
+                let item_bytes = serde_json::to_vec(&entry.transaction)?.len() + 1;
+                if used_bytes.saturating_add(item_bytes) > MAX_MEMPOOL_RESPONSE_BYTES {
                     break;
                 }
-                used_bytes += entry.bytes;
+                used_bytes += item_bytes;
                 transactions.push(entry.transaction.clone());
             }
         }
@@ -2968,10 +2969,11 @@ async fn mempool(
         {
             let pool = query_node.lock_work()?;
             for entry in pool.entries.values().take(limit) {
-                if used_bytes.saturating_add(entry.bytes) > MAX_MEMPOOL_RESPONSE_BYTES {
+                let item_bytes = serde_json::to_vec(&entry.claim)?.len() + 1;
+                if used_bytes.saturating_add(item_bytes) > MAX_MEMPOOL_RESPONSE_BYTES {
                     break;
                 }
-                used_bytes += entry.bytes;
+                used_bytes += item_bytes;
                 work.push(entry.claim.clone());
             }
         }
@@ -3265,8 +3267,8 @@ impl Node {
         let mut selected_transactions = Vec::new();
         let mut selected_ids = BTreeSet::new();
         let mut sender_state: BTreeMap<Address, (u64, u64)> = BTreeMap::new();
-        let mut total_postcard_bytes = 256usize;
-        let mut total_json_bytes = 512usize;
+        let mut total_postcard_bytes = 512usize;
+        let mut total_json_bytes = 1024usize;
 
         // Reserve space for one mandatory verified miner-bound work claim and its job dependencies first.
         let selected_work = {
@@ -3276,8 +3278,8 @@ impl Node {
                 if *entry_miner != miner || *parent != tip {
                     continue;
                 }
-                let claim_postcard = postcard::to_stdvec(&entry.claim)?.len();
-                let claim_json = serde_json::to_vec(&entry.claim)?.len();
+                let claim_postcard = postcard::to_stdvec(&entry.claim)?.len() + 4;
+                let claim_json = serde_json::to_vec(&entry.claim)?.len() + 1;
                 if total_postcard_bytes + claim_postcard > MAX_BLOCK_BYTES
                     || total_json_bytes + claim_json > MAX_BLOCK_JSON_BYTES
                 {
@@ -3325,8 +3327,8 @@ impl Node {
                         ok = false;
                         break;
                     }
-                    let tx_postcard = postcard::to_stdvec(tx)?.len();
-                    let tx_json = serde_json::to_vec(tx)?.len();
+                    let tx_postcard = postcard::to_stdvec(tx)?.len() + 4;
+                    let tx_json = serde_json::to_vec(tx)?.len() + 1;
                     extra_postcard += tx_postcard;
                     extra_json += tx_json;
                     if total_postcard_bytes + extra_postcard > MAX_BLOCK_BYTES
@@ -3420,8 +3422,8 @@ impl Node {
                     (transaction_cost(tx), effective_transaction_debit(tx))
                 {
                     if available >= cost {
-                        let tx_postcard = candidate.bytes;
-                        let tx_json = serde_json::to_vec(tx)?.len();
+                        let tx_postcard = candidate.bytes + 4;
+                        let tx_json = serde_json::to_vec(tx)?.len() + 1;
                         if total_postcard_bytes + tx_postcard <= MAX_BLOCK_BYTES
                             && total_json_bytes + tx_json <= MAX_BLOCK_JSON_BYTES
                         {
@@ -5637,5 +5639,72 @@ mod tests {
             canonical_rate_limit_ip("2001:db8:1234:5678::1".parse().unwrap()),
             canonical_rate_limit_ip("2001:db8:1234:5678::dead".parse().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_stale_nonce_before_elf_parse_and_caps_mempool_json() {
+        let (_dir, node) = work_test_node(4);
+        let owner = key(1);
+        let (chain_id, genesis_hash) = {
+            let chain = node.lock_chain().unwrap();
+            (chain.chain_id(), chain.genesis_hash())
+        };
+
+        // Nonce 1 when expected_nonce == 0 must fail with InvalidNonce BEFORE ELF parsing runs.
+        let future_nonce_bad_elf = Transaction::signed_job(
+            &owner,
+            chain_id,
+            genesis_hash,
+            Job {
+                program: b"not-an-elf".to_vec(),
+                public_input: vec![],
+                exit_code: 0,
+            },
+            20,
+            1,
+            1,
+        )
+        .unwrap();
+        let error = submit_transaction(State(node.clone()), Json(future_nonce_bad_elf))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(
+            error.message.contains("invalid nonce"),
+            "unexpected error: {}",
+            error.message
+        );
+
+        // /v1/mempool must budget JSON size, not postcard size, so response stays <= 4 MiB.
+        for nonce in 0..3_u64 {
+            let large_job = Transaction::signed_job(
+                &owner,
+                chain_id,
+                genesis_hash,
+                Job {
+                    program: vec![200_u8; 500_000],
+                    public_input: vec![],
+                    exit_code: 0,
+                },
+                20,
+                1,
+                nonce,
+            )
+            .unwrap();
+            let id = large_job.id().unwrap();
+            node.lock_transactions()
+                .unwrap()
+                .insert(id, large_job)
+                .unwrap();
+        }
+        let Json(resp) = mempool(State(node), Query(MempoolQuery { limit: Some(10) }))
+            .await
+            .unwrap();
+        let encoded_len = serde_json::to_vec(&resp).unwrap().len();
+        assert!(
+            encoded_len <= MAX_MEMPOOL_RESPONSE_BYTES,
+            "mempool JSON {encoded_len} exceeded {MAX_MEMPOOL_RESPONSE_BYTES}"
+        );
+        assert!(resp.transactions.len() < 3);
     }
 }
