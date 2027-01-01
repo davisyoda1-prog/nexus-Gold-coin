@@ -14,7 +14,7 @@ use std::{
 use clap::Parser;
 use nexus_chain::{
     Address, Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, Transaction,
-    UsefulWorkVerifier, WorkClaim, WorkContext,
+    UsefulWorkVerifier, WorkClaim, WorkContext, MAX_ELF_DECODED_BYTES, MAX_ELF_INSTRUCTIONS,
 };
 use nexus_wallet::EncryptedWallet;
 use reqwest::Client;
@@ -23,6 +23,8 @@ use thiserror::Error;
 use tokio::{task, time};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+mod sandbox;
 
 #[derive(Parser)]
 #[command(name = "nexus-miner", about = "Automated Nexus Gold useful-work miner")]
@@ -159,13 +161,19 @@ struct Miner {
     failures: BTreeMap<Hash, Instant>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.prove_worker {
         run_prove_worker()?;
         return Ok(());
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_miner(cli))
+}
+
+async fn run_miner(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -491,6 +499,7 @@ const MAX_STATUS_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_JOBS_LIST_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_JOB_OVERHEAD_BYTES: usize = 128 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_WORKER_STDIN_BYTES: usize = 128 * 1024 * 1024;
 const MAX_WORKER_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
 
@@ -540,12 +549,19 @@ async fn run_bounded_prover(
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
     let mut handle = task::spawn_blocking(move || -> Result<WorkClaim, MinerError> {
-        let mut child = Command::new(exe)
+        let sandbox_dir = sandbox::SandboxWorkdir::create_read_only();
+        let mut command = Command::new(exe);
+        command
             .arg("--prove-worker")
+            .current_dir(sandbox_dir.path())
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        if let Some(rayon_threads) = env::var_os("RAYON_NUM_THREADS") {
+            command.env("RAYON_NUM_THREADS", rayon_threads);
+        }
+        let mut child = command.spawn()?;
         let stdout_handle = child.stdout.take().map(|out| {
             std::thread::spawn(move || read_bounded_stream(out, MAX_WORKER_STDOUT_BYTES))
         });
@@ -614,9 +630,15 @@ async fn run_bounded_prover(
 
 fn run_prove_worker() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Vec::new();
-    std::io::stdin().read_to_end(&mut input)?;
+    std::io::stdin()
+        .take(MAX_WORKER_STDIN_BYTES as u64 + 1)
+        .read_to_end(&mut input)?;
+    if input.len() > MAX_WORKER_STDIN_BYTES {
+        return Err("proving worker input exceeded maximum byte budget".into());
+    }
     let payload: WorkerPayload = serde_json::from_slice(&input)?;
-    apply_memory_limit(payload.max_memory_bytes);
+    sandbox::apply_worker_sandbox(payload.max_memory_bytes)
+        .map_err(|error| MinerError::Job(format!("failed to apply prover sandbox: {error}")))?;
     let context = WorkContext {
         chain_id: payload.chain_id,
         genesis_hash: payload.genesis_hash,
@@ -629,29 +651,16 @@ fn run_prove_worker() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn apply_memory_limit(max_memory_bytes: u64) {
-    if max_memory_bytes == 0 {
-        return;
-    }
-    let limit = libc::rlimit {
-        rlim_cur: max_memory_bytes as libc::rlim_t,
-        rlim_max: max_memory_bytes as libc::rlim_t,
-    };
-    unsafe {
-        let _ = libc::setrlimit(libc::RLIMIT_AS, &limit);
-    }
-}
-
-#[cfg(not(unix))]
-fn apply_memory_limit(_max_memory_bytes: u64) {}
-
 fn prove_and_verify(
     pending: PendingJobInfo,
     private_input: Vec<u8>,
     context: WorkContext,
 ) -> Result<WorkClaim, MinerError> {
-    let elf = nexus_core::nvm::ElfFile::from_bytes(&pending.job.program)?;
+    let elf = nexus_core::nvm::ElfFile::from_bytes_bounded(
+        &pending.job.program,
+        MAX_ELF_DECODED_BYTES,
+        MAX_ELF_INSTRUCTIONS,
+    )?;
     let (view, trace) = nexus_core::nvm::k_trace(
         elf,
         &context.associated_data(),
@@ -672,7 +681,11 @@ fn prove_and_verify(
     }
     let public_output = view.view_public_output().unwrap_or_default();
     let proof = nexus_core::stwo::prove(&trace, &view)?;
-    nexus_core::stwo::verify(proof.clone(), &view)?;
+    nexus_core::stwo::verify_bounded(
+        proof.clone(),
+        &view,
+        nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE,
+    )?;
     let claim = WorkClaim {
         job_id: pending.id,
         public_output,

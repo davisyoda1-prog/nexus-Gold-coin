@@ -1,7 +1,8 @@
 //! Public-testnet node for the Nexus proof-of-useful-work chain.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Ordering as CmpOrdering,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -565,6 +566,12 @@ struct TransactionEntry {
     program_hash: Option<Hash>,
 }
 
+fn fee_rate_cmp(fee_a: u64, bytes_a: usize, fee_b: u64, bytes_b: usize) -> CmpOrdering {
+    let lhs = (fee_a as u128) * (bytes_b.max(1) as u128);
+    let rhs = (fee_b as u128) * (bytes_a.max(1) as u128);
+    lhs.cmp(&rhs)
+}
+
 #[derive(Default)]
 struct TransactionPool {
     entries: BTreeMap<Hash, TransactionEntry>,
@@ -573,9 +580,38 @@ struct TransactionPool {
 
 impl TransactionPool {
     fn insert(&mut self, id: Hash, transaction: Transaction) -> Result<bool, ApiError> {
+        self.insert_with_eviction_check(id, transaction)
+            .map(|(inserted, _)| inserted)
+    }
+
+    fn insert_with_eviction_check(
+        &mut self,
+        id: Hash,
+        transaction: Transaction,
+    ) -> Result<(bool, bool), ApiError> {
+        self.insert_with_limits(
+            id,
+            transaction,
+            MAX_MEMPOOL_ITEMS,
+            MAX_TRANSACTION_POOL_BYTES,
+        )
+    }
+
+    fn insert_with_limits(
+        &mut self,
+        id: Hash,
+        transaction: Transaction,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<(bool, bool), ApiError> {
         let bytes = postcard::to_stdvec(&transaction)
             .map_err(NodeError::from)?
             .len();
+        if bytes > max_bytes {
+            return Err(ApiError::capacity(
+                "transaction exceeds mempool byte budget",
+            ));
+        }
         let program_hash = match &transaction {
             Transaction::PublishJob { payload, .. } => Some(payload.job.program_hash()),
             Transaction::Transfer { .. } => None,
@@ -586,7 +622,7 @@ impl TransactionPool {
                 .saturating_sub(existing.bytes)
                 .checked_add(bytes)
                 .ok_or_else(|| ApiError::capacity("transaction pool capacity exceeded"))?;
-            if new_total > MAX_TRANSACTION_POOL_BYTES {
+            if new_total > max_bytes {
                 return Err(ApiError::capacity(
                     "transaction mempool byte budget is full",
                 ));
@@ -600,20 +636,93 @@ impl TransactionPool {
                     program_hash,
                 },
             );
-            return Ok(false);
+            return Ok((false, false));
         }
-        if self.entries.len() >= MAX_MEMPOOL_ITEMS {
-            return Err(ApiError::capacity("transaction mempool is full"));
+
+        let needs_count = self.entries.len() >= max_items;
+        let needs_bytes = self
+            .total_bytes
+            .checked_add(bytes)
+            .is_none_or(|total| total > max_bytes);
+        let mut evicted_ids = Vec::new();
+        if needs_count || needs_bytes {
+            let candidate_sender = transaction.sender();
+            let candidate_nonce = transaction.nonce();
+            let candidate_fee = transaction.fee();
+
+            let mut by_sender: BTreeMap<Address, Vec<(u64, Hash, u64, usize)>> = BTreeMap::new();
+            for (entry_id, entry) in &self.entries {
+                by_sender
+                    .entry(entry.transaction.sender())
+                    .or_default()
+                    .push((
+                        entry.transaction.nonce(),
+                        *entry_id,
+                        entry.transaction.fee(),
+                        entry.bytes,
+                    ));
+            }
+            for list in by_sender.values_mut() {
+                list.sort_by_key(|(nonce, _, _, _)| *nonce);
+            }
+
+            let mut remaining_len = self.entries.len();
+            let mut remaining_bytes = self.total_bytes;
+            while remaining_len >= max_items
+                || remaining_bytes
+                    .checked_add(bytes)
+                    .is_none_or(|total| total > max_bytes)
+            {
+                let victim = by_sender
+                    .iter()
+                    .filter_map(|(sender, list)| {
+                        let (nonce, entry_id, fee, entry_bytes) = list.last().copied()?;
+                        if *sender == candidate_sender && nonce < candidate_nonce {
+                            return None;
+                        }
+                        if fee_rate_cmp(fee, entry_bytes, candidate_fee, bytes) != CmpOrdering::Less
+                        {
+                            return None;
+                        }
+                        Some((*sender, entry_id, fee, entry_bytes))
+                    })
+                    .min_by(|a, b| {
+                        fee_rate_cmp(a.2, a.3, b.2, b.3)
+                            .then_with(|| b.3.cmp(&a.3))
+                            .then_with(|| a.1.cmp(&b.1))
+                    });
+
+                let Some((victim_sender, victim_id, _, victim_bytes)) = victim else {
+                    let message = if remaining_len >= max_items {
+                        "transaction mempool is full"
+                    } else {
+                        "transaction mempool byte budget is full"
+                    };
+                    return Err(ApiError::capacity(message));
+                };
+                if let Some(list) = by_sender.get_mut(&victim_sender) {
+                    list.pop();
+                }
+                remaining_len -= 1;
+                remaining_bytes = remaining_bytes.saturating_sub(victim_bytes);
+                evicted_ids.push(victim_id);
+            }
         }
+
+        let mut evicted_job = false;
+        for victim_id in evicted_ids {
+            if let Some(removed) = self.entries.remove(&victim_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                if matches!(removed.transaction, Transaction::PublishJob { .. }) {
+                    evicted_job = true;
+                }
+            }
+        }
+
         let new_total = self
             .total_bytes
             .checked_add(bytes)
             .ok_or_else(|| ApiError::capacity("transaction pool capacity exceeded"))?;
-        if new_total > MAX_TRANSACTION_POOL_BYTES {
-            return Err(ApiError::capacity(
-                "transaction mempool byte budget is full",
-            ));
-        }
         self.total_bytes = new_total;
         self.entries.insert(
             id,
@@ -623,7 +732,7 @@ impl TransactionPool {
                 program_hash,
             },
         );
-        Ok(true)
+        Ok((true, evicted_job))
     }
 
     fn remove(&mut self, id: &Hash) {
@@ -2575,8 +2684,12 @@ async fn submit_transaction(
                 return Err(error.into());
             }
         }
-        match transactions.insert(id, transaction) {
-            Ok(_) => {
+        match transactions.insert_with_eviction_check(id, transaction) {
+            Ok((_, evicted_job)) => {
+                if evicted_job {
+                    let mut work = query_node.lock_work()?;
+                    work.retain_valid(&chain, &transactions);
+                }
                 query_node
                     .inner
                     .metrics
@@ -3179,45 +3292,106 @@ impl Node {
             chosen
         };
 
-        for (sender, list) in by_sender {
-            let (mut expected_nonce, mut available) = sender_state
-                .get(&sender)
-                .copied()
-                .unwrap_or_else(|| (chain.next_nonce(sender), chain.balance(sender)));
-            for (id, tx) in list {
-                if selected_ids.contains(&id) {
-                    continue;
-                }
-                if tx.nonce() < expected_nonce {
-                    continue;
-                }
-                if tx.nonce() != expected_nonce {
-                    break;
-                }
-                let Ok(cost) = transaction_cost(&tx) else {
-                    break;
-                };
-                let Ok(debit) = effective_transaction_debit(&tx) else {
-                    break;
-                };
-                if available < cost {
-                    break;
-                }
-                let tx_postcard = postcard::to_stdvec(&tx)?.len();
-                let tx_json = serde_json::to_vec(&tx)?.len();
-                if total_postcard_bytes + tx_postcard > MAX_BLOCK_BYTES
-                    || total_json_bytes + tx_json > MAX_BLOCK_JSON_BYTES
+        #[derive(Eq, PartialEq)]
+        struct BlockTxCandidate {
+            sender: Address,
+            index: usize,
+            id: Hash,
+            fee: u64,
+            bytes: usize,
+        }
+
+        impl Ord for BlockTxCandidate {
+            fn cmp(&self, other: &Self) -> CmpOrdering {
+                fee_rate_cmp(self.fee, self.bytes, other.fee, other.bytes)
+                    .then_with(|| self.fee.cmp(&other.fee))
+                    .then_with(|| other.id.cmp(&self.id))
+            }
+        }
+
+        impl PartialOrd for BlockTxCandidate {
+            fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap = BinaryHeap::new();
+        for (sender, list) in &by_sender {
+            let (expected_nonce, available) = *sender_state
+                .entry(*sender)
+                .or_insert_with(|| (chain.next_nonce(*sender), chain.balance(*sender)));
+            let mut idx = 0usize;
+            while idx < list.len()
+                && (selected_ids.contains(&list[idx].0) || list[idx].1.nonce() < expected_nonce)
+            {
+                idx += 1;
+            }
+            if let Some((id, tx)) = list.get(idx) {
+                if tx.nonce() == expected_nonce
+                    && transaction_cost(tx).is_ok_and(|cost| available >= cost)
                 {
-                    break;
+                    let bytes = postcard::to_stdvec(tx)?.len();
+                    heap.push(BlockTxCandidate {
+                        sender: *sender,
+                        index: idx,
+                        id: *id,
+                        fee: tx.fee(),
+                        bytes,
+                    });
                 }
-                available -= debit;
-                expected_nonce = match expected_nonce.checked_add(1) {
-                    Some(next) => next,
-                    None => break,
-                };
-                total_postcard_bytes += tx_postcard;
-                total_json_bytes += tx_json;
-                selected_transactions.push(tx);
+            }
+        }
+
+        while let Some(candidate) = heap.pop() {
+            let sender = candidate.sender;
+            let list = &by_sender[&sender];
+            let (_, tx) = &list[candidate.index];
+            let (mut expected_nonce, mut available) = sender_state[&sender];
+            if tx.nonce() == expected_nonce {
+                if let (Ok(cost), Ok(debit)) =
+                    (transaction_cost(tx), effective_transaction_debit(tx))
+                {
+                    if available >= cost {
+                        let tx_postcard = candidate.bytes;
+                        let tx_json = serde_json::to_vec(tx)?.len();
+                        if total_postcard_bytes + tx_postcard <= MAX_BLOCK_BYTES
+                            && total_json_bytes + tx_json <= MAX_BLOCK_JSON_BYTES
+                        {
+                            if let Some(next_nonce) = expected_nonce.checked_add(1) {
+                                available -= debit;
+                                expected_nonce = next_nonce;
+                                sender_state.insert(sender, (expected_nonce, available));
+                                total_postcard_bytes += tx_postcard;
+                                total_json_bytes += tx_json;
+                                selected_ids.insert(candidate.id);
+                                selected_transactions.push(tx.clone());
+
+                                let mut next_idx = candidate.index + 1;
+                                while next_idx < list.len()
+                                    && (selected_ids.contains(&list[next_idx].0)
+                                        || list[next_idx].1.nonce() < expected_nonce)
+                                {
+                                    next_idx += 1;
+                                }
+                                if let Some((next_id, next_tx)) = list.get(next_idx) {
+                                    if next_tx.nonce() == expected_nonce
+                                        && transaction_cost(next_tx)
+                                            .is_ok_and(|next_cost| available >= next_cost)
+                                    {
+                                        let next_bytes = postcard::to_stdvec(next_tx)?.len();
+                                        heap.push(BlockTxCandidate {
+                                            sender,
+                                            index: next_idx,
+                                            id: *next_id,
+                                            fee: next_tx.fee(),
+                                            bytes: next_bytes,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -5051,5 +5225,153 @@ mod tests {
         let recovered = reopened.replay(genesis, MockVerifier, false).unwrap();
         assert_eq!(recovered.tip(), chain.tip());
         assert_eq!(recovered.balance(miner), chain.balance(miner));
+    }
+
+    #[test]
+    fn mempool_evicts_lower_fee_per_byte_and_assembles_by_weight() {
+        let sender_a = key(10);
+        let sender_b = key(11);
+        let sender_c = key(12);
+        let chain_id = Hash::digest(b"mempool-weight-test");
+        let genesis_hash = Hash::digest(b"mempool-weight-genesis");
+
+        let tx_a0 =
+            Transaction::signed_transfer(&sender_a, chain_id, genesis_hash, address(1), 10, 100, 0)
+                .unwrap();
+        let tx_a1 =
+            Transaction::signed_transfer(&sender_a, chain_id, genesis_hash, address(1), 10, 5, 1)
+                .unwrap();
+        let tx_b0 =
+            Transaction::signed_transfer(&sender_b, chain_id, genesis_hash, address(1), 10, 50, 0)
+                .unwrap();
+        let tx_c_equal =
+            Transaction::signed_transfer(&sender_c, chain_id, genesis_hash, address(1), 10, 5, 0)
+                .unwrap();
+        let tx_c_high =
+            Transaction::signed_transfer(&sender_c, chain_id, genesis_hash, address(1), 10, 200, 0)
+                .unwrap();
+        let big_job = Transaction::signed_job(
+            &sender_c,
+            chain_id,
+            genesis_hash,
+            nexus_chain::Job {
+                program: vec![1_u8; 32_000],
+                public_input: vec![],
+                exit_code: 0,
+            },
+            20,
+            1_000,
+            1,
+        )
+        .unwrap();
+        let big_job_bytes = postcard::to_stdvec(&big_job).unwrap().len();
+        let small_bytes = postcard::to_stdvec(&tx_a0).unwrap().len();
+        // Verify fee-per-byte weighting: big_job has higher absolute fee (1000 > 200)
+        // but lower fee-per-byte because of its 8 KB payload.
+        assert_eq!(
+            fee_rate_cmp(big_job.fee(), big_job_bytes, tx_c_high.fee(), small_bytes),
+            CmpOrdering::Less
+        );
+
+        let mut pool = TransactionPool::default();
+        pool.insert_with_limits(tx_a0.id().unwrap(), tx_a0.clone(), 3, 64 * 1024)
+            .unwrap();
+        pool.insert_with_limits(tx_a1.id().unwrap(), tx_a1.clone(), 3, 64 * 1024)
+            .unwrap();
+        pool.insert_with_limits(tx_b0.id().unwrap(), tx_b0.clone(), 3, 64 * 1024)
+            .unwrap();
+
+        // Equal fee-per-byte spam must not churn an existing mempool entry.
+        assert!(pool
+            .insert_with_limits(tx_c_equal.id().unwrap(), tx_c_equal, 3, 64 * 1024)
+            .is_err());
+
+        // Higher fee-per-byte evicts tx_a1 (lowest fee-per-byte leaf), leaving tx_a0 intact.
+        pool.insert_with_limits(tx_c_high.id().unwrap(), tx_c_high.clone(), 3, 64 * 1024)
+            .unwrap();
+        assert!(!pool.contains_key(&tx_a1.id().unwrap()));
+        assert!(pool.contains_key(&tx_a0.id().unwrap()));
+        assert!(pool.contains_key(&tx_c_high.id().unwrap()));
+
+        // Byte-budget saturation rejects a bloated job whose fee-per-byte is lower than all entries.
+        assert!(pool
+            .insert_with_limits(big_job.id().unwrap(), big_job, 10, small_bytes * 3)
+            .is_err());
+
+        // Block assembly orders cross-sender transactions by fee-per-byte descending.
+        let (_dir, node) = work_test_node(4);
+        let miner = address(5);
+        let job = nexus_chain::Job {
+            program: b"mock".to_vec(),
+            public_input: vec![],
+            exit_code: 0,
+        };
+        let mut custom_genesis = genesis();
+        custom_genesis
+            .allocations
+            .insert(Address::from(&sender_a), 1_000);
+        custom_genesis
+            .allocations
+            .insert(Address::from(&sender_b), 1_000);
+        let custom_chain = Chain::new(custom_genesis, NexusProofVerifier).unwrap();
+        let node_chain_id = custom_chain.chain_id();
+        let node_genesis_hash = custom_chain.genesis_hash();
+        let tip = custom_chain.tip();
+        *node.lock_chain().unwrap() = custom_chain;
+
+        let owner = key(1);
+        let job_tx =
+            Transaction::signed_job(&owner, node_chain_id, node_genesis_hash, job, 10, 0, 0)
+                .unwrap();
+        let job_id = job_tx.id().unwrap();
+        let low_tx = Transaction::signed_transfer(
+            &sender_a,
+            node_chain_id,
+            node_genesis_hash,
+            address(1),
+            10,
+            5,
+            0,
+        )
+        .unwrap();
+        let high_tx = Transaction::signed_transfer(
+            &sender_b,
+            node_chain_id,
+            node_genesis_hash,
+            address(1),
+            10,
+            250,
+            0,
+        )
+        .unwrap();
+        let low_id = low_tx.id().unwrap();
+        let high_id = high_tx.id().unwrap();
+        {
+            let mut tx_pool = node.lock_transactions().unwrap();
+            tx_pool.insert(job_id, job_tx).unwrap();
+            tx_pool.insert(low_id, low_tx).unwrap();
+            tx_pool.insert(high_id, high_tx).unwrap();
+            node.lock_work()
+                .unwrap()
+                .insert(
+                    job_id,
+                    miner,
+                    tip,
+                    WorkClaim {
+                        job_id,
+                        public_output: vec![],
+                        proof: vec![1, 2, 3],
+                    },
+                )
+                .unwrap();
+        }
+        let assembled = node.assemble_block(miner, Some(100), 100).unwrap();
+        let tx_ids: Vec<Hash> = assembled
+            .transactions
+            .iter()
+            .map(|tx| tx.id().unwrap())
+            .collect();
+        // First is job_tx (reserved with WorkClaim), then high_tx ahead of low_tx regardless of address order.
+        assert_eq!(tx_ids, vec![job_id, high_id, low_id]);
     }
 }

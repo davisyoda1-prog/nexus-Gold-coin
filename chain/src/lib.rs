@@ -284,7 +284,7 @@ impl Transaction {
         }
     }
 
-    fn fee(&self) -> Amount {
+    pub fn fee(&self) -> Amount {
         match self {
             Self::Transfer { payload, .. } => payload.fee,
             Self::PublishJob { payload, .. } => payload.fee,
@@ -292,14 +292,12 @@ impl Transaction {
     }
 
     pub fn verify_signature(&self) -> Result<(), ChainError> {
-        let (payload, signature) = match self {
-            Self::Transfer { payload, signature } => {
-                (signing_bytes(TRANSFER_KIND_TAG, payload)?, signature)
-            }
-            Self::PublishJob { payload, signature } => {
-                (signing_bytes(PUBLISH_JOB_KIND_TAG, payload)?, signature)
-            }
+        let signature = match self {
+            Self::Transfer { signature, .. } | Self::PublishJob { signature, .. } => signature,
         };
+        if signature.public_key.ml_dsa_65.len() != ML_DSA_65_PUBLIC_KEY_BYTES {
+            return Err(ChainError::InvalidSignature);
+        }
         if signature.public_key.address() != self.sender() {
             return Err(ChainError::InvalidSignature);
         }
@@ -307,6 +305,10 @@ impl Transaction {
             .map_err(|_| ChainError::InvalidSignature)?;
         let ed25519_signature = Ed25519Signature::from_slice(&signature.ed25519)
             .map_err(|_| ChainError::InvalidSignature)?;
+        let payload = match self {
+            Self::Transfer { payload, .. } => signing_bytes(TRANSFER_KIND_TAG, payload)?,
+            Self::PublishJob { payload, .. } => signing_bytes(PUBLISH_JOB_KIND_TAG, payload)?,
+        };
         ed25519_key
             .verify_strict(&payload, &ed25519_signature)
             .map_err(|_| ChainError::InvalidSignature)?;
@@ -2191,6 +2193,41 @@ mod tests {
         assert!(matches!(
             NexusProofVerifier.validate_job(&over_boundary_job),
             Err(NexusProofError::RamTraceBudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_ml_dsa_key_length_and_bad_ed25519_before_ml_dsa() {
+        let sender = key(15);
+        let recipient = Address::from(&key(16));
+        let mut tx = Transaction::signed_transfer(
+            &sender,
+            Hash::digest(b"sig-order"),
+            Hash::digest(b"sig-order-genesis"),
+            recipient,
+            10,
+            1,
+            0,
+        )
+        .unwrap();
+        assert!(tx.verify_signature().is_ok());
+
+        let mut bad_ed = tx.clone();
+        if let Transaction::Transfer { signature, .. } = &mut bad_ed {
+            signature.ed25519[0] ^= 1;
+            signature.ml_dsa_65.clear();
+        }
+        assert!(matches!(
+            bad_ed.verify_signature(),
+            Err(ChainError::InvalidSignature)
+        ));
+
+        if let Transaction::Transfer { signature, .. } = &mut tx {
+            signature.public_key.ml_dsa_65.pop();
+        }
+        assert!(matches!(
+            tx.verify_signature(),
+            Err(ChainError::InvalidSignature)
         ));
     }
 }
