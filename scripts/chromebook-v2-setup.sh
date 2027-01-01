@@ -15,7 +15,7 @@ fi
 WALLET_DIR="$HOME/.nexus-gold"
 CONFIG_DIR="$HOME/nexus-gold"
 BIN_DIR="$HOME/.local/bin"
-DATA_DIR="$CONFIG_DIR/data-v2"
+DATA_DIR="$CONFIG_DIR/data-v2.1"
 TOKEN_FILE="$CONFIG_DIR/admin-token"
 SKIP_USB_BACKUP=false
 OVERWRITE_CONFIGS=false
@@ -192,14 +192,22 @@ faucet_addr = os.environ["NEXUS_FAUCET_ADDR"]
 overwrite = os.environ.get("NEXUS_OVERWRITE_CONFIGS") == "true"
 
 node_path = cfg / "nexus-node-v2.json"
+template_node = json.loads((repo / "node/nexus-node.example.json").read_text(encoding="utf-8"))
+v21_network = template_node["network_name"]
 if overwrite or not node_path.exists():
-    node_cfg = json.loads((repo / "node/nexus-node.example.json").read_text(encoding="utf-8"))
+    node_cfg = dict(template_node)
     if node_cfg["treasury_address"].startswith("REPLACE_"):
         node_cfg["treasury_address"] = owner_addr
     if node_cfg["faucet_address"].startswith("REPLACE_"):
         node_cfg["faucet_address"] = faucet_addr
     node_cfg["data_dir"] = os.environ["NEXUS_DATA_DIR"]
     node_path.write_text(json.dumps(node_cfg, indent=2) + "\n", encoding="utf-8")
+else:
+    node_cfg = json.loads(node_path.read_text(encoding="utf-8"))
+    if node_cfg.get("network_name") == "nexus-gold-public-testnet-v2-pqc":
+        node_cfg["network_name"] = v21_network
+        node_cfg["data_dir"] = os.environ["NEXUS_DATA_DIR"]
+        node_path.write_text(json.dumps(node_cfg, indent=2) + "\n", encoding="utf-8")
 
 faucet_path = cfg / "nexus-faucet-v2.json"
 if overwrite or not faucet_path.exists():
@@ -207,9 +215,16 @@ if overwrite or not faucet_path.exists():
     if faucet_cfg["faucet_address"].startswith("REPLACE_"):
         faucet_cfg["faucet_address"] = faucet_addr
     faucet_cfg["wallet_path"] = os.environ["NEXUS_FAUCET_WALLET"]
-    faucet_cfg["ledger_path"] = str(cfg / "faucet-claims-v2.jsonl")
+    faucet_cfg["ledger_path"] = str(cfg / "faucet-claims-v2.1.jsonl")
     faucet_path.write_text(json.dumps(faucet_cfg, indent=2) + "\n", encoding="utf-8")
     os.chmod(faucet_path, 0o600)
+else:
+    faucet_cfg = json.loads(faucet_path.read_text(encoding="utf-8"))
+    if faucet_cfg.get("network_name") == "nexus-gold-public-testnet-v2-pqc":
+        faucet_cfg["network_name"] = v21_network
+        faucet_cfg["ledger_path"] = str(cfg / "faucet-claims-v2.1.jsonl")
+        faucet_path.write_text(json.dumps(faucet_cfg, indent=2) + "\n", encoding="utf-8")
+        os.chmod(faucet_path, 0o600)
 
 explorer_path = cfg / "nexus-explorer-v2.json"
 if overwrite or not explorer_path.exists():
@@ -236,6 +251,12 @@ if overwrite or not miner_path.exists():
     miner_cfg["private_input_dir"] = str(cfg / "miner-inputs")
     miner_path.write_text(json.dumps(miner_cfg, indent=2) + "\n", encoding="utf-8")
     os.chmod(miner_path, 0o600)
+else:
+    miner_cfg = json.loads(miner_path.read_text(encoding="utf-8"))
+    if miner_cfg.get("network_name") == "nexus-gold-public-testnet-v2-pqc":
+        miner_cfg["network_name"] = v21_network
+        miner_path.write_text(json.dumps(miner_cfg, indent=2) + "\n", encoding="utf-8")
+        os.chmod(miner_path, 0o600)
 PY
 
 cat > "$BIN_DIR/nexus-v2-node" <<'EOF'
@@ -277,7 +298,7 @@ elif [[ ! -f "$HOME/.bashrc" ]]; then
 fi
 
 echo
-echo "=== Nexus Gold v2 setup complete ==="
+echo "=== Nexus Gold v2.1 setup complete ==="
 echo "Owner address:  $OWNER_ADDRESS"
 echo "Faucet address: $FAUCET_ADDRESS"
 echo "Miner address:  $MINER_ADDRESS"
@@ -286,7 +307,4 @@ echo "Open 4 terminal tabs and run one command per tab:"
 echo "  1. source ~/.bashrc && nexus-v2-node"
 echo "  2. source ~/.bashrc && nexus-v2-faucet"
 echo "  3. source ~/.bashrc && nexus-v2-explorer   (open http://127.0.0.1:8081)"
-echo "  4. Before mining on a fresh standalone genesis, publish an initial job from the funded faucet wallet:"
-echo "     nexus-wallet --wallet \"$FAUCET_WALLET\" publish-job --program \"$REPO_DIR/vm/test/fib_10.elf\" --bounty 10"
-echo "     Then start the miner:"
-echo "     source ~/.bashrc && nexus-v2-miner"
+echo "  4. source ~/.bashrc && nexus-v2-miner      (mines posted jobs or the protocol fallback job automatically)"

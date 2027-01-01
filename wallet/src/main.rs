@@ -22,7 +22,7 @@ struct Cli {
     node: String,
     #[arg(
         long,
-        default_value = "nexus-gold-public-testnet-v2-pqc",
+        default_value = "nexus-gold-public-testnet-v2.1-pqc",
         global = true
     )]
     network: String,
@@ -61,6 +61,8 @@ enum Command {
     SubmitWork {
         #[arg(long)]
         job_id: String,
+        #[arg(long, default_value_t = 0)]
+        nonce: u64,
         #[arg(long)]
         proof: PathBuf,
         #[arg(long)]
@@ -83,6 +85,8 @@ struct StatusResponse {
 #[derive(Deserialize)]
 struct AccountPendingResponse {
     next_available_nonce: u64,
+    #[serde(default)]
+    key_finalized: bool,
 }
 
 #[derive(Deserialize)]
@@ -150,16 +154,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let wallet = EncryptedWallet::load(wallet_path)?;
             let signing_key = unlock(&wallet)?;
             let address = wallet.address()?;
-            let nonce = next_pending_aware_nonce(&client, node, address).await?;
-            let transaction = Transaction::signed_transfer(
-                &signing_key,
-                expected_chain,
-                genesis_hash,
-                parse_address(&to)?,
-                parse_nxg(&amount)?,
-                parse_nxg(&fee)?,
-                nonce,
-            )?;
+            let pending = fetch_pending_account(&client, node, address).await?;
+            let nonce = pending.next_available_nonce;
+            let transaction = if pending.key_finalized {
+                Transaction::signed_transfer_registered(
+                    &signing_key,
+                    expected_chain,
+                    genesis_hash,
+                    parse_address(&to)?,
+                    parse_nxg(&amount)?,
+                    parse_nxg(&fee)?,
+                    nonce,
+                )?
+            } else {
+                Transaction::signed_transfer(
+                    &signing_key,
+                    expected_chain,
+                    genesis_hash,
+                    parse_address(&to)?,
+                    parse_nxg(&amount)?,
+                    parse_nxg(&fee)?,
+                    nonce,
+                )?
+            };
             submit(&client, format!("{node}/v1/transactions"), &transaction).await?;
             println!("Transaction submitted: {:?}", transaction.id()?);
         }
@@ -175,26 +192,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let wallet = EncryptedWallet::load(wallet_path)?;
             let signing_key = unlock(&wallet)?;
             let address = wallet.address()?;
-            let nonce = next_pending_aware_nonce(&client, node, address).await?;
-            let transaction = Transaction::signed_job(
-                &signing_key,
-                expected_chain,
-                genesis_hash,
-                Job {
-                    program: std::fs::read(program)?,
-                    public_input: read_optional(public_input)?,
-                    exit_code,
-                },
-                parse_nxg(&bounty)?,
-                parse_nxg(&fee)?,
-                nonce,
-            )?;
+            let pending = fetch_pending_account(&client, node, address).await?;
+            let nonce = pending.next_available_nonce;
+            let job = Job {
+                program: std::fs::read(program)?,
+                public_input: read_optional(public_input)?,
+                exit_code,
+            };
+            let transaction = if pending.key_finalized {
+                Transaction::signed_job_registered(
+                    &signing_key,
+                    expected_chain,
+                    genesis_hash,
+                    job,
+                    parse_nxg(&bounty)?,
+                    parse_nxg(&fee)?,
+                    nonce,
+                )?
+            } else {
+                Transaction::signed_job(
+                    &signing_key,
+                    expected_chain,
+                    genesis_hash,
+                    job,
+                    parse_nxg(&bounty)?,
+                    parse_nxg(&fee)?,
+                    nonce,
+                )?
+            };
             let job_id = transaction.id()?;
             submit(&client, format!("{node}/v1/transactions"), &transaction).await?;
             println!("Job submitted: {}", hex::encode(job_id.0));
         }
         Command::SubmitWork {
             job_id,
+            nonce,
             proof,
             public_output,
         } => {
@@ -202,6 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let wallet = EncryptedWallet::load(wallet_path)?;
             let request = serde_json::json!({
                 "job_id": parse_hash(&job_id)?,
+                "nonce": nonce,
                 "public_output": read_optional(public_output)?,
                 "proof": std::fs::read(proof)?,
                 "miner": hex::encode(wallet.address()?.0),
@@ -260,11 +293,11 @@ async fn fetch_account(
     decode_json_response(response).await
 }
 
-async fn next_pending_aware_nonce(
+async fn fetch_pending_account(
     client: &reqwest::Client,
     node: &str,
     address: Address,
-) -> Result<u64, Box<dyn std::error::Error>> {
+) -> Result<AccountPendingResponse, Box<dyn std::error::Error>> {
     let response = client
         .get(format!(
             "{node}/v1/accounts/{}/pending",
@@ -272,8 +305,7 @@ async fn next_pending_aware_nonce(
         ))
         .send()
         .await?;
-    let pending: AccountPendingResponse = decode_json_response(response).await?;
-    Ok(pending.next_available_nonce)
+    decode_json_response(response).await
 }
 
 async fn submit<T: serde::Serialize + ?Sized>(

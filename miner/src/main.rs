@@ -13,7 +13,8 @@ use std::{
 
 use clap::Parser;
 use nexus_chain::{
-    Address, Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, Transaction,
+    commitment_seal, proof_commitment_digest, protocol_fallback_job, protocol_fallback_job_id,
+    work_target, Address, Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, Transaction,
     UsefulWorkVerifier, WorkClaim, WorkContext, MAX_ELF_DECODED_BYTES, MAX_ELF_INSTRUCTIONS,
 };
 use nexus_wallet::EncryptedWallet;
@@ -124,7 +125,12 @@ struct WorkerPayload {
     genesis_hash: Hash,
     parent: Hash,
     miner: Address,
+    work_difficulty: u64,
     max_memory_bytes: u64,
+}
+
+fn default_work_difficulty() -> u64 {
+    1
 }
 
 #[derive(Clone, Deserialize)]
@@ -132,6 +138,8 @@ struct StatusResponse {
     chain_id: Hash,
     genesis_hash: Hash,
     tip: Hash,
+    #[serde(default = "default_work_difficulty")]
+    work_difficulty: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -143,6 +151,7 @@ struct JobSummary {
 #[derive(Serialize)]
 struct SubmitWorkRequest {
     job_id: Hash,
+    nonce: u64,
     public_output: Vec<u8>,
     proof: Vec<u8>,
     miner: String,
@@ -305,56 +314,77 @@ impl Miner {
         }
         let now = Instant::now();
         self.failures.retain(|_, retry_at| *retry_at > now);
-        let Some(job) = jobs
+        let selected_user_job = jobs
             .into_iter()
             .filter(|job| !self.failures.contains_key(&job.id))
-            .max_by_key(|job| job.bounty)
-        else {
-            return Ok(());
-        };
-        let id = hex::encode(job.id.0);
-        let max_job_response_bytes = self.job_response_budget();
-        let pending: PendingJobInfo = match get_json(
-            &self.client,
-            &format!("{}/v1/jobs/{id}", self.node_url),
-            max_job_response_bytes,
-        )
-        .await
+            .max_by_key(|job| job.bounty);
+
+        let (job_id_hash, job_bounty, pending, private_input) = if let Some(job) = selected_user_job
         {
-            Ok(pending) => pending,
-            Err(error) => {
+            let id = hex::encode(job.id.0);
+            let max_job_response_bytes = self.job_response_budget();
+            let pending: PendingJobInfo = match get_json(
+                &self.client,
+                &format!("{}/v1/jobs/{id}", self.node_url),
+                max_job_response_bytes,
+            )
+            .await
+            {
+                Ok(pending) => pending,
+                Err(error) => {
+                    self.defer(job.id);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.validate_job_size(&pending) {
                 self.defer(job.id);
                 return Err(error);
             }
-        };
-        if let Err(error) = self.validate_job_size(&pending) {
-            self.defer(job.id);
-            return Err(error);
-        }
-        let tx: Transaction = match get_json(
-            &self.client,
-            &format!("{}/v1/transactions/{id}", self.node_url),
-            max_job_response_bytes,
-        )
-        .await
-        {
-            Ok(tx) => tx,
-            Err(error) => {
+            let tx: Transaction = match get_json(
+                &self.client,
+                &format!("{}/v1/transactions/{id}", self.node_url),
+                max_job_response_bytes,
+            )
+            .await
+            {
+                Ok(tx) => tx,
+                Err(error) => {
+                    self.defer(job.id);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.authenticate_job_transaction(job.id, &pending, &tx) {
                 self.defer(job.id);
                 return Err(error);
             }
-        };
-        if let Err(error) = self.authenticate_job_transaction(job.id, &pending, &tx) {
-            self.defer(job.id);
-            return Err(error);
-        }
-        let private_input = match self.private_input(job.id) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.defer(job.id);
-                return Err(error);
+            let private_input = match self.private_input(job.id) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.defer(job.id);
+                    return Err(error);
+                }
+            };
+            (job.id, job.bounty, pending, private_input)
+        } else {
+            let max_job_response_bytes = self.job_response_budget();
+            let fallback: PendingJobInfo = get_json(
+                &self.client,
+                &format!("{}/v1/jobs/fallback", self.node_url),
+                max_job_response_bytes,
+            )
+            .await?;
+            if fallback.id != protocol_fallback_job_id()
+                || fallback.bounty != 0
+                || fallback.job != protocol_fallback_job()
+            {
+                return Err(MinerError::Job(
+                    "node fallback job does not match protocol fallback job".into(),
+                ));
             }
+            self.validate_job_size(&fallback)?;
+            (fallback.id, 0, fallback, Vec::new())
         };
+        let id = hex::encode(job_id_hash.0);
         let payload = WorkerPayload {
             pending,
             private_input,
@@ -362,6 +392,7 @@ impl Miner {
             genesis_hash: self.genesis_hash,
             parent: status.tip,
             miner: self.miner_address,
+            work_difficulty: status.work_difficulty.max(1),
             max_memory_bytes: self.config.max_prove_memory_bytes,
         };
         let max_prove_duration = Duration::from_secs(self.config.max_prove_seconds);
@@ -373,7 +404,9 @@ impl Miner {
         let claim = match run_bounded_prover(payload, max_prove_duration, tip_watch).await {
             Ok(claim) => claim,
             Err(error) => {
-                self.defer(job.id);
+                if job_id_hash != protocol_fallback_job_id() {
+                    self.defer(job_id_hash);
+                }
                 return Err(error);
             }
         };
@@ -382,6 +415,7 @@ impl Miner {
             &format!("{}/v1/work", self.node_url),
             &SubmitWorkRequest {
                 job_id: claim.job_id,
+                nonce: claim.nonce,
                 public_output: claim.public_output,
                 proof: claim.proof,
                 miner: hex::encode(self.miner_address.0),
@@ -390,7 +424,9 @@ impl Miner {
         )
         .await
         {
-            self.defer(job.id);
+            if job_id_hash != protocol_fallback_job_id() {
+                self.defer(job_id_hash);
+            }
             return Err(error);
         }
         if let Err(error) = post_json::<_, serde_json::Value>(
@@ -403,11 +439,13 @@ impl Miner {
         )
         .await
         {
-            self.defer(job.id);
+            if job_id_hash != protocol_fallback_job_id() {
+                self.defer(job_id_hash);
+            }
             return Err(error);
         }
-        info!(job_id = %id, bounty = job.bounty, "proved job and mined block");
-        self.failures.remove(&job.id);
+        info!(job_id = %id, bounty = job_bounty, nonce = claim.nonce, "proved job and mined block");
+        self.failures.remove(&job_id_hash);
         Ok(())
     }
 
@@ -705,14 +743,15 @@ fn run_prove_worker() -> Result<(), Box<dyn std::error::Error>> {
     let payload: WorkerPayload = serde_json::from_slice(&input)?;
     sandbox::apply_worker_sandbox(payload.max_memory_bytes)
         .map_err(|error| MinerError::Job(format!("failed to apply prover sandbox: {error}")))?;
-    let context = WorkContext {
-        chain_id: payload.chain_id,
-        genesis_hash: payload.genesis_hash,
-        parent: payload.parent,
-        job_id: payload.pending.id,
-        miner: payload.miner,
-    };
-    let claim = prove_and_verify(payload.pending, payload.private_input, context)?;
+    let claim = prove_and_verify(
+        payload.pending,
+        payload.private_input,
+        payload.chain_id,
+        payload.genesis_hash,
+        payload.parent,
+        payload.miner,
+        payload.work_difficulty,
+    )?;
     serde_json::to_writer(std::io::stdout(), &claim)?;
     Ok(())
 }
@@ -720,48 +759,76 @@ fn run_prove_worker() -> Result<(), Box<dyn std::error::Error>> {
 fn prove_and_verify(
     pending: PendingJobInfo,
     private_input: Vec<u8>,
-    context: WorkContext,
+    chain_id: Hash,
+    genesis_hash: Hash,
+    parent: Hash,
+    miner: Address,
+    work_difficulty: u64,
 ) -> Result<WorkClaim, MinerError> {
     let elf = nexus_core::nvm::ElfFile::from_bytes_bounded(
         &pending.job.program,
         MAX_ELF_DECODED_BYTES,
         MAX_ELF_INSTRUCTIONS,
     )?;
-    let (view, trace) = nexus_core::nvm::k_trace(
-        elf,
-        &context.associated_data(),
-        &pending.job.public_input,
-        &private_input,
-        1,
-    )?;
-    let exit_code = view
-        .view_exit_code()
-        .and_then(|bytes| bytes.get(..4).and_then(|value| value.try_into().ok()))
-        .map(u32::from_le_bytes)
-        .ok_or_else(|| MinerError::Job("execution did not produce an exit code".into()))?;
-    if exit_code != pending.job.exit_code {
-        return Err(MinerError::Job(format!(
-            "execution exit code {exit_code} does not match expected {}",
-            pending.job.exit_code
-        )));
+    let target = work_target(work_difficulty);
+    let mut nonce = 0_u64;
+    loop {
+        let context = WorkContext {
+            chain_id,
+            genesis_hash,
+            parent,
+            job_id: pending.id,
+            miner,
+            nonce,
+        };
+        let (view, trace) = nexus_core::nvm::k_trace(
+            elf.clone(),
+            &context.associated_data(),
+            &pending.job.public_input,
+            &private_input,
+            1,
+        )?;
+        let exit_code = view
+            .view_exit_code()
+            .and_then(|bytes| bytes.get(..4).and_then(|value| value.try_into().ok()))
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| MinerError::Job("execution did not produce an exit code".into()))?;
+        if exit_code != pending.job.exit_code {
+            return Err(MinerError::Job(format!(
+                "execution exit code {exit_code} does not match expected {}",
+                pending.job.exit_code
+            )));
+        }
+        let public_output = view.view_public_output().unwrap_or_default();
+        let proof = nexus_core::stwo::prove(&trace, &view)?;
+        let seal = proof_commitment_digest(&proof)
+            .map(commitment_seal)
+            .ok_or_else(|| {
+                MinerError::Job("generated proof is missing commitment metadata".into())
+            })?;
+        if seal > target {
+            nonce = nonce
+                .checked_add(1)
+                .ok_or_else(|| MinerError::Job("exhausted proof search nonce space".into()))?;
+            continue;
+        }
+        nexus_core::stwo::verify_bounded(
+            proof.clone(),
+            &view,
+            nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE,
+        )?;
+        let claim = WorkClaim {
+            job_id: pending.id,
+            nonce,
+            public_output,
+            proof: postcard::to_stdvec(&NexusWorkProof {
+                proof,
+                memory_layout: trace.memory_layout,
+            })?,
+        };
+        NexusProofVerifier.verify(&pending.job, &claim, context)?;
+        return Ok(claim);
     }
-    let public_output = view.view_public_output().unwrap_or_default();
-    let proof = nexus_core::stwo::prove(&trace, &view)?;
-    nexus_core::stwo::verify_bounded(
-        proof.clone(),
-        &view,
-        nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE,
-    )?;
-    let claim = WorkClaim {
-        job_id: pending.id,
-        public_output,
-        proof: postcard::to_stdvec(&NexusWorkProof {
-            proof,
-            memory_layout: trace.memory_layout,
-        })?,
-    };
-    NexusProofVerifier.verify(&pending.job, &claim, context)?;
-    Ok(claim)
 }
 
 async fn read_bounded_json<T: DeserializeOwned>(

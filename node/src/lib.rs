@@ -25,8 +25,10 @@ use axum::{
     Json, Router,
 };
 use nexus_chain::{
-    Address, Block, Chain, ChainConfig, ChainError, ChainSnapshot, Genesis, Hash, Job,
-    NexusProofVerifier, PendingJobInfo, Transaction, UsefulWorkVerifier, WorkClaim,
+    commitment_seal, protocol_fallback_job, protocol_fallback_job_id, Address, Block, Chain,
+    ChainConfig, ChainError, ChainSnapshot, Genesis, Hash, Job, NexusProofVerifier, PendingJobInfo,
+    Transaction, TransactionAuth, UsefulWorkVerifier, WorkClaim, DEFAULT_MINIMUM_TRACE_ROWS,
+    DEFAULT_MINIMUM_WORK_DIFFICULTY, DEFAULT_TARGET_BLOCK_SECONDS,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -106,6 +108,24 @@ pub struct NodeConfig {
     pub rpc_timeout_seconds: u64,
     #[serde(default)]
     pub trusted_proxy_ips: Vec<IpAddr>,
+    #[serde(default = "default_minimum_trace_rows")]
+    pub minimum_trace_rows: u64,
+    #[serde(default = "default_minimum_work_difficulty")]
+    pub minimum_work_difficulty: u64,
+    #[serde(default = "default_target_block_seconds")]
+    pub target_block_seconds: u64,
+}
+
+fn default_minimum_trace_rows() -> u64 {
+    DEFAULT_MINIMUM_TRACE_ROWS
+}
+
+fn default_minimum_work_difficulty() -> u64 {
+    DEFAULT_MINIMUM_WORK_DIFFICULTY
+}
+
+fn default_target_block_seconds() -> u64 {
+    DEFAULT_TARGET_BLOCK_SECONDS
 }
 
 fn default_sync_interval() -> u64 {
@@ -159,6 +179,9 @@ impl NodeConfig {
                 treasury_share_bps: self.treasury_share_percent as u16 * 100,
                 treasury_address,
                 max_reorg_depth: self.max_reorg_depth,
+                minimum_trace_rows: self.minimum_trace_rows,
+                minimum_work_difficulty: self.minimum_work_difficulty,
+                target_block_seconds: self.target_block_seconds,
             },
             allocations: BTreeMap::from([(faucet_address, self.faucet_balance)]),
         })
@@ -827,6 +850,11 @@ impl TransactionPool {
                 if tx.nonce() != expected_nonce {
                     continue;
                 }
+                if matches!(tx.auth(), TransactionAuth::Registered { .. })
+                    && !chain.is_key_finalized(sender)
+                {
+                    continue;
+                }
                 let Ok(cost) = transaction_cost(&tx) else {
                     continue;
                 };
@@ -932,7 +960,8 @@ impl WorkPool {
         let entries = std::mem::take(&mut self.entries);
         self.total_bytes = 0;
         for ((job_id, miner, parent), entry) in entries {
-            let known_job = chain.pending_job(job_id).is_some()
+            let known_job = job_id == protocol_fallback_job_id()
+                || chain.pending_job(job_id).is_some()
                 || matches!(
                     transactions.get(&job_id),
                     Some(Transaction::PublishJob { .. })
@@ -1109,6 +1138,7 @@ impl Node {
             .route("/v1/transactions/{id}/status", get(transaction_status))
             .route("/v1/explorer/blocks/{height}", get(block_summary))
             .route("/v1/jobs", get(pending_jobs))
+            .route("/v1/jobs/fallback", get(fallback_job))
             .route("/v1/jobs/{id}", get(pending_job))
             .route("/v1/blocks/{height}", get(block_at))
             .route(
@@ -1300,7 +1330,7 @@ impl Node {
                     actual: reorg_depth,
                 }));
             }
-            if candidate.height() <= chain.height() {
+            if candidate.cumulative_work() <= chain.cumulative_work() {
                 return Ok(false);
             }
             if candidate.tip() != expected_tip {
@@ -1653,26 +1683,34 @@ impl Node {
         else {
             return;
         };
-        let (local_height, local_tip, local_chain_id, local_genesis, max_reorg) =
-            match self.lock_chain() {
-                Ok(chain) => (
-                    chain.height(),
-                    chain.tip(),
-                    chain.chain_id(),
-                    chain.genesis_hash(),
-                    chain.max_reorg_depth(),
-                ),
-                Err(_) => return,
-            };
+        let (
+            local_height,
+            local_tip,
+            local_chain_id,
+            local_genesis,
+            max_reorg,
+            local_cumulative_work,
+        ) = match self.lock_chain() {
+            Ok(chain) => (
+                chain.height(),
+                chain.tip(),
+                chain.chain_id(),
+                chain.genesis_hash(),
+                chain.max_reorg_depth(),
+                chain.cumulative_work(),
+            ),
+            Err(_) => return,
+        };
         if remote.chain_id != local_chain_id || remote.genesis_hash != local_genesis {
             warn!(%peer, "peer has a different genesis");
             return;
         }
-        if local_height >= remote.height {
+        let remote_cumulative_work = remote.cumulative_work.parse::<u128>().unwrap_or(0);
+        if local_cumulative_work >= remote_cumulative_work {
             return;
         }
         let min_common = local_height.saturating_sub(max_reorg);
-        let mut common_height = local_height;
+        let mut common_height = local_height.min(remote.height);
         while common_height > 0 {
             let Some(remote_hash) = self.fetch_remote_block_hash(peer, common_height).await else {
                 return;
@@ -1786,11 +1824,12 @@ impl Node {
             if !valid_batch {
                 break;
             }
-            if candidate_height > local_height {
+            if candidate.cumulative_work() > local_cumulative_work {
                 break;
             }
         }
-        if !valid_batch || suffix.is_empty() || candidate_height <= local_height {
+        if !valid_batch || suffix.is_empty() || candidate.cumulative_work() <= local_cumulative_work
+        {
             return;
         }
         let expected_tip = if candidate_height == remote.height {
@@ -1821,7 +1860,7 @@ impl Node {
         let Ok(mut finalized_chain) = self.inner.finalized_chain.lock() else {
             return;
         };
-        let (delta, reset_prefix) = {
+        let (delta, delta_works, reset_prefix) = {
             let Ok(chain) = self.lock_chain() else {
                 return;
             };
@@ -1851,16 +1890,22 @@ impl Node {
             if retained_matches {
                 (
                     chain.blocks()[retained_height as usize..finalized_height as usize].to_vec(),
+                    chain.block_works()[retained_height as usize..finalized_height as usize]
+                        .to_vec(),
                     None,
                 )
             } else {
-                (Vec::new(), chain.prefix_clone(finalized_height).ok())
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    chain.prefix_clone(finalized_height).ok(),
+                )
             }
         };
 
         if let Some(reanchored) = reset_prefix {
             *finalized_chain = reanchored;
-        } else if let Err(error) = finalized_chain.advance_trusted_blocks(&delta) {
+        } else if let Err(error) = finalized_chain.advance_trusted_blocks(&delta, &delta_works) {
             warn!(%error, "failed to advance retained finalized state");
             return;
         }
@@ -2068,6 +2113,10 @@ async fn metrics(State(node): State<Node>) -> Result<impl IntoResponse, ApiError
                 "nexus_gold_height {}\n",
                 "# TYPE nexus_gold_total_supply gauge\n",
                 "nexus_gold_total_supply {}\n",
+                "# TYPE nexus_gold_cumulative_work gauge\n",
+                "nexus_gold_cumulative_work {}\n",
+                "# TYPE nexus_gold_work_difficulty gauge\n",
+                "nexus_gold_work_difficulty {}\n",
                 "# TYPE nexus_gold_accepted_blocks_total counter\n",
                 "nexus_gold_accepted_blocks_total {}\n",
                 "# TYPE nexus_gold_accepted_transactions_total counter\n",
@@ -2091,6 +2140,8 @@ async fn metrics(State(node): State<Node>) -> Result<impl IntoResponse, ApiError
             ),
             chain.height(),
             chain.total_supply(),
+            chain.cumulative_work(),
+            chain.next_work_difficulty(),
             body_node
                 .inner
                 .metrics
@@ -2161,6 +2212,12 @@ pub struct StatusResponse {
     pub finalized_height: u64,
     pub tip: Hash,
     pub total_supply: u64,
+    #[serde(default)]
+    pub cumulative_work: String,
+    #[serde(default = "default_minimum_work_difficulty")]
+    pub work_difficulty: u64,
+    #[serde(default = "default_minimum_trace_rows")]
+    pub minimum_trace_rows: u64,
     pub pending_transactions: usize,
     pub pending_work: usize,
     pub peers: usize,
@@ -2213,6 +2270,9 @@ async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
             finalized_height: chain.height().saturating_sub(chain.max_reorg_depth()),
             tip: chain.tip(),
             total_supply: chain.total_supply(),
+            cumulative_work: chain.cumulative_work().to_string(),
+            work_difficulty: chain.next_work_difficulty(),
+            minimum_trace_rows: chain.minimum_trace_rows(),
             pending_transactions: query_node.lock_transactions()?.len(),
             pending_work: query_node.lock_work()?.len(),
             peers: query_node
@@ -2238,6 +2298,10 @@ pub struct AccountResponse {
     pub address: String,
     pub balance: u64,
     pub next_nonce: u64,
+    #[serde(default)]
+    pub key_registered: bool,
+    #[serde(default)]
+    pub key_finalized: bool,
 }
 
 async fn account(
@@ -2252,6 +2316,8 @@ async fn account(
             address: hex::encode(parsed.0),
             balance: chain.balance(parsed),
             next_nonce: chain.next_nonce(parsed),
+            key_registered: chain.registered_key(parsed).is_some(),
+            key_finalized: chain.is_key_finalized(parsed),
         })
     })
     .await?;
@@ -2267,6 +2333,10 @@ pub struct AccountPendingResponse {
     pub pending_nonces: Vec<u64>,
     pub next_available_nonce: u64,
     pub has_pending_transactions: bool,
+    #[serde(default)]
+    pub key_registered: bool,
+    #[serde(default)]
+    pub key_finalized: bool,
 }
 
 async fn account_pending(
@@ -2311,6 +2381,8 @@ async fn account_pending(
             has_pending_transactions: !pending_nonces.is_empty(),
             pending_nonces,
             next_available_nonce,
+            key_registered: chain.registered_key(parsed).is_some(),
+            key_finalized: chain.is_key_finalized(parsed),
         })
     })
     .await?;
@@ -2422,6 +2494,7 @@ pub struct BlockSummary {
     pub height: u64,
     pub parent: Hash,
     pub timestamp: u64,
+    pub difficulty: u64,
     pub miner: String,
     pub transaction_count: usize,
     pub work_count: usize,
@@ -2480,6 +2553,7 @@ async fn block_summary(
             height: block.height,
             parent: block.parent,
             timestamp: block.timestamp,
+            difficulty: block.difficulty,
             miner: hex::encode(block.miner.0),
             transaction_count: block.transactions.len(),
             work_count: block.work.len(),
@@ -2532,6 +2606,15 @@ async fn pending_jobs(
     })
     .await?;
     Ok(Json(summaries))
+}
+
+async fn fallback_job() -> ApiResult<PendingJobInfo> {
+    Ok(Json(PendingJobInfo {
+        id: protocol_fallback_job_id(),
+        owner: Address([0; 32]),
+        job: protocol_fallback_job(),
+        bounty: 0,
+    }))
 }
 
 async fn pending_job(
@@ -2612,6 +2695,14 @@ fn available_job_summaries(
 }
 
 fn find_pending_job_info(node: &Node, id: Hash) -> Result<Option<PendingJobInfo>, NodeError> {
+    if id == protocol_fallback_job_id() {
+        return Ok(Some(PendingJobInfo {
+            id,
+            owner: Address([0; 32]),
+            job: protocol_fallback_job(),
+            bounty: 0,
+        }));
+    }
     {
         let chain = node.lock_chain()?;
         if let Some(info) = chain.pending_job_info(id) {
@@ -2635,6 +2726,9 @@ fn find_job_for_work(
     transactions: &TransactionPool,
     job_id: Hash,
 ) -> Option<Job> {
+    if job_id == protocol_fallback_job_id() {
+        return Some(protocol_fallback_job());
+    }
     if let Some(job) = chain.pending_job(job_id) {
         return Some(job.clone());
     }
@@ -2854,6 +2948,8 @@ fn effective_transaction_debit(transaction: &Transaction) -> Result<u64, ChainEr
 #[derive(Debug, Deserialize)]
 struct SubmitWorkRequest {
     job_id: Hash,
+    #[serde(default)]
+    nonce: u64,
     public_output: Vec<u8>,
     proof: Vec<u8>,
     miner: String,
@@ -2866,13 +2962,14 @@ async fn submit_work(
     let miner = parse_address(&request.miner)?;
     let claim = WorkClaim {
         job_id: request.job_id,
+        nonce: request.nonce,
         public_output: request.public_output,
         proof: request.proof,
     };
     let job_id = claim.job_id;
     let query_node = node.clone();
     let hash = run_work_blocking(&node, move || {
-        let (job, context, verifier) = {
+        let (job, context, verifier, min_trace_rows, target) = {
             let chain = query_node.lock_chain()?;
             let transactions = query_node.lock_transactions()?;
             let Some(job) = find_job_for_work(&chain, &transactions, job_id) else {
@@ -2883,19 +2980,51 @@ async fn submit_work(
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(NodeError::Chain(ChainError::JobUnavailable(job_id)));
             };
-            let context = chain.work_context(job_id, miner);
+            let context = chain.work_context(job_id, miner, claim.nonce);
             let verifier = *chain.verifier();
-            (job, context, verifier)
+            (
+                job,
+                context,
+                verifier,
+                chain.minimum_trace_rows(),
+                chain.work_target(),
+            )
         };
-        if let Err(error) = verifier.verify(&job, &claim, context) {
+        let verified = match verifier.verify(&job, &claim, context) {
+            Ok(verified) => verified,
+            Err(error) => {
+                query_node
+                    .inner
+                    .metrics
+                    .rejected_work
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(NodeError::Chain(ChainError::InvalidUsefulWork(
+                    error.to_string(),
+                )));
+            }
+        };
+        if verified.trace_rows < min_trace_rows {
             query_node
                 .inner
                 .metrics
                 .rejected_work
                 .fetch_add(1, Ordering::Relaxed);
-            return Err(NodeError::Chain(ChainError::InvalidUsefulWork(
-                error.to_string(),
-            )));
+            return Err(NodeError::Chain(ChainError::InsufficientTraceRows {
+                minimum: min_trace_rows,
+                actual: verified.trace_rows,
+            }));
+        }
+        let seal = commitment_seal(verified.commitment_digest);
+        if seal > target {
+            query_node
+                .inner
+                .metrics
+                .rejected_work
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(NodeError::Chain(ChainError::InsufficientProofWork {
+                seal,
+                target,
+            }));
         }
         let chain = query_node.lock_chain()?;
         if chain.tip() != context.parent {
@@ -3246,6 +3375,7 @@ impl Node {
             requested_timestamp.unwrap_or_else(|| now.max(parent_timestamp.saturating_add(1)));
         let tip = chain.tip();
         let height = chain.height() + 1;
+        let difficulty = chain.next_work_difficulty();
 
         let mut by_sender: BTreeMap<Address, Vec<(Hash, Transaction)>> = BTreeMap::new();
         {
@@ -3282,7 +3412,7 @@ impl Node {
                 {
                     continue;
                 }
-                if chain.pending_job(*job_id).is_some() {
+                if *job_id == protocol_fallback_job_id() || chain.pending_job(*job_id).is_some() {
                     total_postcard_bytes += claim_postcard;
                     total_json_bytes += claim_json;
                     chosen.push(entry.claim.clone());
@@ -3466,6 +3596,7 @@ impl Node {
             height,
             tip,
             timestamp,
+            difficulty,
             miner,
             selected_transactions,
             selected_work,
@@ -3807,7 +3938,7 @@ pub enum NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_chain::HybridSigningKey;
+    use nexus_chain::{work_target, HybridSigningKey};
 
     #[derive(Debug, Error)]
     #[error("mock verifier error")]
@@ -3824,8 +3955,11 @@ mod tests {
             _job: &nexus_chain::Job,
             _claim: &WorkClaim,
             _context: nexus_chain::WorkContext,
-        ) -> Result<(), Self::Error> {
-            Ok(())
+        ) -> Result<nexus_chain::VerifiedWork, Self::Error> {
+            Ok(nexus_chain::VerifiedWork {
+                trace_rows: 16,
+                commitment_digest: Hash::default(),
+            })
         }
     }
 
@@ -3847,6 +3981,9 @@ mod tests {
                 treasury_share_bps: 500,
                 treasury_address: address(9),
                 max_reorg_depth: 64,
+                minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+                minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+                target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
             },
             allocations: BTreeMap::from([(address(1), 1_000)]),
         }
@@ -3884,6 +4021,9 @@ mod tests {
             rpc_max_concurrent_requests: max_requests,
             rpc_timeout_seconds: 1,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let node = Node::open(&config).unwrap();
         (directory, node)
@@ -3928,7 +4068,11 @@ mod tests {
         let oversized = make_job(oversized, 0);
         for forge_ed25519 in [true, false] {
             let mut forged = oversized.clone();
-            if let Transaction::PublishJob { signature, .. } = &mut forged {
+            if let Transaction::PublishJob {
+                auth: TransactionAuth::Full(signature),
+                ..
+            } = &mut forged
+            {
                 if forge_ed25519 {
                     signature.ed25519[0] ^= 1;
                 } else {
@@ -4229,6 +4373,7 @@ mod tests {
                 State(node.clone()),
                 Json(SubmitWorkRequest {
                     job_id: Hash([0; 32]),
+                    nonce: 0,
                     public_output: vec![],
                     proof: vec![],
                     miner: hex::encode(address(2).0),
@@ -4421,6 +4566,9 @@ mod tests {
             rpc_max_concurrent_requests: 64,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let genesis = config.genesis().unwrap();
         assert_eq!(genesis.config.treasury_share_bps, 500);
@@ -4451,10 +4599,20 @@ mod tests {
         .unwrap();
         let claim = WorkClaim {
             job_id: transaction.id().unwrap(),
+            nonce: 0,
             public_output: vec![],
             proof: vec![],
         };
-        let block = Block::new(1, chain.tip(), 1, miner, vec![transaction], vec![claim]).unwrap();
+        let block = Block::new(
+            1,
+            chain.tip(),
+            1,
+            chain.next_work_difficulty(),
+            miner,
+            vec![transaction],
+            vec![claim],
+        )
+        .unwrap();
         let mut store = BlockStore::open(directory.path()).unwrap();
         assert!(BlockStore::open(directory.path()).is_err());
         chain.add_block(block.clone()).unwrap();
@@ -4510,6 +4668,9 @@ mod tests {
             rpc_max_concurrent_requests: 64,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let node = Node::open(&config).unwrap();
         let owner = key(1);
@@ -4598,6 +4759,9 @@ mod tests {
             rpc_max_concurrent_requests: 64,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         assert!(config.genesis().is_err());
 
@@ -4643,6 +4807,9 @@ mod tests {
             rpc_max_concurrent_requests: 1,
             rpc_timeout_seconds: 1,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let node = Node::open(&config).unwrap();
         let client = "203.0.113.1:1234".parse().unwrap();
@@ -4678,6 +4845,9 @@ mod tests {
             rpc_max_concurrent_requests: 64,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let node = Node::open(&config).unwrap();
         let owner = key(1);
@@ -4704,6 +4874,7 @@ mod tests {
             parent: tip,
             job_id,
             miner,
+            nonce: 0,
         };
         let parsed = nexus_core::nvm::ElfFile::from_bytes(&elf).unwrap();
         let (view, trace) =
@@ -4711,6 +4882,7 @@ mod tests {
         let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
         let claim = WorkClaim {
             job_id,
+            nonce: 0,
             public_output: view.view_public_output().unwrap_or_default(),
             proof: postcard::to_stdvec(&nexus_chain::NexusWorkProof {
                 proof,
@@ -4732,6 +4904,7 @@ mod tests {
                     tip,
                     WorkClaim {
                         job_id,
+                        nonce: 0,
                         public_output: vec![],
                         proof: vec![],
                     },
@@ -4775,34 +4948,55 @@ mod tests {
                 Transaction::signed_job(owner, chain_id, genesis_hash, job.clone(), 20, 1, nonce)
                     .unwrap();
             let job_id = publish.id().unwrap();
-            let parent = {
+            let (parent, difficulty, target) = {
                 let chain = node.lock_chain().unwrap();
-                chain.tip()
+                (
+                    chain.tip(),
+                    chain.next_work_difficulty(),
+                    chain.work_target(),
+                )
             };
-            let context = nexus_chain::WorkContext {
-                chain_id,
-                genesis_hash,
-                parent,
-                job_id,
-                miner,
-            };
-            let (view, trace) =
-                nexus_core::nvm::k_trace(parsed.clone(), &context.associated_data(), &[], &[], 1)
+            let mut nonce_attempt = 0_u64;
+            let claim = loop {
+                let context = nexus_chain::WorkContext {
+                    chain_id,
+                    genesis_hash,
+                    parent,
+                    job_id,
+                    miner,
+                    nonce: nonce_attempt,
+                };
+                let (view, trace) = nexus_core::nvm::k_trace(
+                    parsed.clone(),
+                    &context.associated_data(),
+                    &[],
+                    &[],
+                    1,
+                )
+                .unwrap();
+                let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
+                let seal = nexus_chain::proof_commitment_digest(&proof)
+                    .map(commitment_seal)
                     .unwrap();
-            let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
-            let claim = WorkClaim {
-                job_id,
-                public_output: view.view_public_output().unwrap_or_default(),
-                proof: postcard::to_stdvec(&nexus_chain::NexusWorkProof {
-                    proof,
-                    memory_layout: trace.memory_layout,
-                })
-                .unwrap(),
+                if seal <= target {
+                    break WorkClaim {
+                        job_id,
+                        nonce: nonce_attempt,
+                        public_output: view.view_public_output().unwrap_or_default(),
+                        proof: postcard::to_stdvec(&nexus_chain::NexusWorkProof {
+                            proof,
+                            memory_layout: trace.memory_layout,
+                        })
+                        .unwrap(),
+                    };
+                }
+                nonce_attempt += 1;
             };
             let block = Block::new(
                 offset + 1,
                 parent,
-                now + offset + 1,
+                now + (offset + 1) * 15,
+                difficulty,
                 miner,
                 vec![publish],
                 vec![claim],
@@ -4841,6 +5035,9 @@ mod tests {
             rpc_max_concurrent_requests: 16,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
 
         let local = Node::open(&make_config(local_dir.path().into())).unwrap();
@@ -4935,6 +5132,9 @@ mod tests {
             rpc_max_concurrent_requests: 16,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let node = Node::open(&config).unwrap();
         mine_test_blocks(&node, &owner, address(2), 1);
@@ -5103,6 +5303,9 @@ mod tests {
             rpc_max_concurrent_requests: 16,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let node = Node::open(&config).unwrap();
         let (chain_id, genesis_hash) = {
@@ -5174,6 +5377,9 @@ mod tests {
             rpc_max_concurrent_requests: 16,
             rpc_timeout_seconds: 30,
             trusted_proxy_ips: vec![],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let local = Node::open(&make_config(local_dir.path().into())).unwrap();
         let peer = Node::open(&make_config(peer_dir.path().into())).unwrap();
@@ -5228,6 +5434,9 @@ mod tests {
                 treasury_share_bps: 500,
                 treasury_address: address(9),
                 max_reorg_depth: 1,
+                minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+                minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+                target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
             },
             allocations: BTreeMap::from([(Address::from(&owner), 1_000)]),
         };
@@ -5247,12 +5456,13 @@ mod tests {
             )
             .unwrap();
             let job_id = tx.id().unwrap();
-            let context = chain.work_context(job_id, miner);
+            let context = chain.work_context(job_id, miner, 0);
             let mut expected = context.associated_data();
             expected.extend_from_slice(&job.program_hash().0);
             let proof = Hash::digest(&expected).0.to_vec();
             let claim = WorkClaim {
                 job_id,
+                nonce: 0,
                 public_output: vec![],
                 proof,
             };
@@ -5260,6 +5470,7 @@ mod tests {
                 height,
                 chain.tip(),
                 height * 10,
+                chain.next_work_difficulty(),
                 miner,
                 vec![tx],
                 vec![claim],
@@ -5286,7 +5497,7 @@ mod tests {
                 job: &nexus_chain::Job,
                 claim: &WorkClaim,
                 context: nexus_chain::WorkContext,
-            ) -> Result<(), Self::Error> {
+            ) -> Result<nexus_chain::VerifiedWork, Self::Error> {
                 MockVerifier
                     .verify(job, claim, context)
                     .map_err(|_| nexus_chain::ChainError::InvalidUsefulWork("bad".into()))
@@ -5450,6 +5661,7 @@ mod tests {
                     tip,
                     WorkClaim {
                         job_id,
+                        nonce: 0,
                         public_output: vec![],
                         proof: vec![1, 2, 3],
                     },
@@ -5513,6 +5725,7 @@ mod tests {
                     parent,
                     WorkClaim {
                         job_id,
+                        nonce: 0,
                         public_output: vec![],
                         proof: vec![1],
                     },
@@ -5526,6 +5739,7 @@ mod tests {
                 parent,
                 WorkClaim {
                     job_id,
+                    nonce: 0,
                     public_output: vec![],
                     proof: vec![1],
                 },
@@ -5574,6 +5788,9 @@ mod tests {
             rpc_max_concurrent_requests: 8,
             rpc_timeout_seconds: 5,
             trusted_proxy_ips: vec!["127.0.0.1".parse().unwrap()],
+            minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+            minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+            target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
         };
         let rl_node = Node::open(&test_config).unwrap();
 
@@ -5726,5 +5943,118 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_job_endpoint_mines_repeatedly_with_empty_user_queue() {
+        let (_dir, node) = work_test_node(8);
+        let miner = address(4);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = node.router();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let fallback: PendingJobInfo = client
+            .get(format!("{base}/v1/jobs/fallback"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fallback.id, protocol_fallback_job_id());
+        assert_eq!(fallback.bounty, 0);
+
+        // Mine 2 consecutive blocks using only the protocol fallback job.
+        let parsed = nexus_core::nvm::ElfFile::from_bytes(&fallback.job.program).unwrap();
+        for _ in 0..2 {
+            let st: StatusResponse = client
+                .get(format!("{base}/v1/status"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let target = work_target(st.work_difficulty);
+            let mut nonce = 0_u64;
+            let (output, encoded) = loop {
+                let context = nexus_chain::WorkContext {
+                    chain_id: st.chain_id,
+                    genesis_hash: st.genesis_hash,
+                    parent: st.tip,
+                    job_id: fallback.id,
+                    miner,
+                    nonce,
+                };
+                let (view, trace) = nexus_core::nvm::k_trace(
+                    parsed.clone(),
+                    &context.associated_data(),
+                    &[],
+                    &[],
+                    1,
+                )
+                .unwrap();
+                let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
+                let seal = nexus_chain::proof_commitment_digest(&proof)
+                    .map(commitment_seal)
+                    .unwrap();
+                if seal <= target {
+                    break (
+                        view.view_public_output().unwrap_or_default(),
+                        postcard::to_stdvec(&nexus_chain::NexusWorkProof {
+                            proof,
+                            memory_layout: trace.memory_layout,
+                        })
+                        .unwrap(),
+                    );
+                }
+                nonce += 1;
+            };
+            client
+                .post(format!("{base}/v1/work"))
+                .json(&serde_json::json!({
+                    "job_id": fallback.id,
+                    "nonce": nonce,
+                    "public_output": output,
+                    "proof": encoded,
+                    "miner": hex::encode(miner.0),
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            client
+                .post(format!("{base}/v1/mine"))
+                .json(&serde_json::json!({ "miner": hex::encode(miner.0) }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let final_status: StatusResponse = client
+            .get(format!("{base}/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(final_status.height, 2);
+        assert!(final_status.cumulative_work.parse::<u128>().unwrap() >= 32);
+        server.abort();
     }
 }

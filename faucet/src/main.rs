@@ -146,6 +146,8 @@ struct AccountPendingResponse {
     confirmed_next_nonce: u64,
     finalized_next_nonce: u64,
     has_pending_transactions: bool,
+    #[serde(default)]
+    key_finalized: bool,
 }
 
 #[derive(Deserialize)]
@@ -372,15 +374,27 @@ async fn claim(
         return Err(ApiError::unavailable("faucet reserve protection is active"));
     }
 
-    let transaction = Transaction::signed_transfer(
-        &runtime.signing_key,
-        state.chain_id,
-        state.genesis_hash,
-        recipient,
-        state.config.claim_amount,
-        state.config.transaction_fee,
-        account.confirmed_next_nonce,
-    )?;
+    let transaction = if account.key_finalized {
+        Transaction::signed_transfer_registered(
+            &runtime.signing_key,
+            state.chain_id,
+            state.genesis_hash,
+            recipient,
+            state.config.claim_amount,
+            state.config.transaction_fee,
+            account.confirmed_next_nonce,
+        )?
+    } else {
+        Transaction::signed_transfer(
+            &runtime.signing_key,
+            state.chain_id,
+            state.genesis_hash,
+            recipient,
+            state.config.claim_amount,
+            state.config.transaction_fee,
+            account.confirmed_next_nonce,
+        )?
+    };
     let transaction_id = transaction.id()?;
     runtime.ledger.append(ClaimRecord {
         timestamp: now,

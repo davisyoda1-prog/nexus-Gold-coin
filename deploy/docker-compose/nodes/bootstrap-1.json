@@ -1,5 +1,5 @@
 {
-  "network_name": "nexus-gold-public-testnet-v2-pqc",
+  "network_name": "nexus-gold-public-testnet-v2.1-pqc",
   "listen": "0.0.0.0:8080",
   "public_url": "http://bootstrap-1:8080",
   "data_dir": "/data",

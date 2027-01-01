@@ -17,6 +17,7 @@ struct WorkerPayload {
     genesis_hash: Hash,
     parent: Hash,
     miner: Address,
+    work_difficulty: u64,
     max_memory_bytes: u64,
 }
 
@@ -47,6 +48,7 @@ fn prove_worker_succeeds_under_os_sandbox_with_cleared_env() {
         genesis_hash,
         parent,
         miner,
+        work_difficulty: 1,
         max_memory_bytes: 2 * 1024 * 1024 * 1024,
     };
 
@@ -77,6 +79,7 @@ fn prove_worker_succeeds_under_os_sandbox_with_cleared_env() {
         parent,
         job_id,
         miner,
+        nonce: claim.nonce,
     };
     NexusProofVerifier
         .verify(&job, &claim, context)

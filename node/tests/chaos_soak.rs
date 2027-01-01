@@ -5,7 +5,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use nexus_chain::{Address, HybridSigningKey, Job, NexusWorkProof, Transaction, WorkContext};
+use nexus_chain::{
+    commitment_seal, proof_commitment_digest, work_target, Address, HybridSigningKey, Job,
+    NexusWorkProof, Transaction, WorkContext, DEFAULT_MINIMUM_TRACE_ROWS,
+    DEFAULT_MINIMUM_WORK_DIFFICULTY, DEFAULT_TARGET_BLOCK_SECONDS,
+};
 use nexus_node::{Node, NodeConfig, StatusResponse};
 use reqwest::Client;
 use tokio::net::TcpListener;
@@ -89,6 +93,9 @@ fn make_config(
         rpc_max_concurrent_requests: 16,
         rpc_timeout_seconds: 60,
         trusted_proxy_ips: vec![],
+        minimum_trace_rows: DEFAULT_MINIMUM_TRACE_ROWS,
+        minimum_work_difficulty: DEFAULT_MINIMUM_WORK_DIFFICULTY,
+        target_block_seconds: DEFAULT_TARGET_BLOCK_SECONDS,
     }
 }
 
@@ -138,24 +145,41 @@ async fn publish_and_mine_real_block(
         .error_for_status()
         .unwrap();
 
-    let context = WorkContext {
-        chain_id: status.chain_id,
-        genesis_hash: status.genesis_hash,
-        parent: status.tip,
-        job_id,
-        miner,
+    let target = work_target(status.work_difficulty);
+    let mut work_nonce = 0_u64;
+    let (public_output, proof_bytes) = loop {
+        let context = WorkContext {
+            chain_id: status.chain_id,
+            genesis_hash: status.genesis_hash,
+            parent: status.tip,
+            job_id,
+            miner,
+            nonce: work_nonce,
+        };
+        let (view, trace) =
+            nexus_core::nvm::k_trace(parsed.clone(), &context.associated_data(), &[], &[], 1)
+                .unwrap();
+        let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
+        let seal = proof_commitment_digest(&proof)
+            .map(commitment_seal)
+            .unwrap();
+        if seal <= target {
+            break (
+                view.view_public_output().unwrap_or_default(),
+                postcard::to_stdvec(&NexusWorkProof {
+                    proof,
+                    memory_layout: trace.memory_layout,
+                })
+                .unwrap(),
+            );
+        }
+        work_nonce += 1;
     };
-    let (view, trace) =
-        nexus_core::nvm::k_trace(parsed, &context.associated_data(), &[], &[], 1).unwrap();
-    let proof = nexus_core::stwo::prove(&trace, &view).unwrap();
     let claim_body = serde_json::json!({
         "job_id": job_id,
-        "public_output": view.view_public_output().unwrap_or_default(),
-        "proof": postcard::to_stdvec(&NexusWorkProof {
-            proof,
-            memory_layout: trace.memory_layout,
-        })
-        .unwrap(),
+        "nonce": work_nonce,
+        "public_output": public_output,
+        "proof": proof_bytes,
         "miner": hex::encode(miner.0),
     });
 

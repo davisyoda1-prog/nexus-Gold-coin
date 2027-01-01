@@ -1,9 +1,10 @@
 # Nexus Gold v3 Scaling & Cryptography Roadmap (Design RFCs)
 
 This document captures design notes for post-v2 scaling, bandwidth reduction,
-and cryptographic upgrades. None of these proposals are active on
-`nexus-gold-public-testnet-v2-pqc`; activating any consensus or transaction-wire
-change requires a new chain ID (`nexus-l1:v3`) and independent security review.
+and cryptographic upgrades. Note that **RFC-001 (First-Spend Public Key Registry)**
+is now active on `nexus-gold-public-testnet-v2.1-pqc`; the remaining v3 proposals
+below remain inactive design notes requiring a future `nexus-l1:v3` upgrade and
+independent security review.
 
 ---
 

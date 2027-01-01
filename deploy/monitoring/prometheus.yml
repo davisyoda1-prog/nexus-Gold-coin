@@ -14,4 +14,4 @@ scrape_configs:
           - bootstrap-2:8080
           - bootstrap-3:8080
         labels:
-          network: nexus-gold-public-testnet-v2-pqc
+          network: nexus-gold-public-testnet-v2.1-pqc

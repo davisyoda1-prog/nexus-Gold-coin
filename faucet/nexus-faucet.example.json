@@ -1,7 +1,7 @@
 {
   "listen": "127.0.0.1:8090",
   "node_url": "http://127.0.0.1:8080",
-  "network_name": "nexus-gold-public-testnet-v2-pqc",
+  "network_name": "nexus-gold-public-testnet-v2.1-pqc",
   "wallet_path": "~/.nexus-gold/faucet-wallet.json",
   "ledger_path": "~/nexus-gold/faucet-claims.jsonl",
   "faucet_address": "REPLACE_WITH_NEW_PQC_FAUCET_ADDRESS",

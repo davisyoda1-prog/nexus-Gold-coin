@@ -84,13 +84,33 @@ testnet node:
   witnesses local, generates proofs, verifies them locally and through the
   consensus verifier, and only then requests block assembly.
 
-Public testnet v2 uses mandatory hybrid transaction authorization. An address
-is a domain-separated SHA-256 commitment to an Ed25519 public key and an
-ML-DSA-65 public key. Every transaction must carry valid signatures from both
-keys. ML-DSA-65 implements the final NIST FIPS 204 standard and is intended as a
-defense against future cryptographically relevant quantum computers; this does
-not replace independent cryptographic review or make an unqualified claim of
-quantum-proof security.
+Public testnet v2.1 (`nexus-gold-public-testnet-v2.1-pqc`) builds on v2's
+mandatory hybrid transaction authorization (`Ed25519` + `NIST FIPS 204 ML-DSA-65`)
+and adds:
+
+- **Cumulative verified proof-cost fork choice:** Branches are ordered by
+  cumulative `difficulty * trace_rows` (`u128`) rather than raw block count.
+- **Difficulty retargeting & proof seal:** Blocks bind a target `difficulty`
+  retargeted over an 8-block window toward `target_block_seconds` (15s default),
+  with a minimum trace-row floor and a `WorkClaim.nonce` bound into zkVM
+  associated data (`seal <= u64::MAX / difficulty`).
+- **Deterministic protocol fallback job (`GET /v1/jobs/fallback`):** Miners can
+  always mine the embedded zero-bounty fallback program when user job queues
+  are empty.
+- **RFC-001 first-spend key registry:** After an account's first `Full`
+  transaction is finalized (`height - max_reorg_depth`), repeat spends from
+  `nexus-wallet` and `nexus-faucet` automatically use `TransactionAuth::Registered`,
+  saving 1,984 bytes (~37%) per transaction.
+
+An address is a domain-separated SHA-256 commitment to an Ed25519 public key
+and an ML-DSA-65 public key. ML-DSA-65 implements the final NIST FIPS 204
+standard and is intended as a defense against future cryptographically relevant
+quantum computers; this does not replace independent cryptographic review or
+make an unqualified claim of quantum-proof security.
+
+Upgrading from pre-v2.1 testnet data: keep your existing encrypted v2 hybrid
+wallets (`~/.nexus-gold/*.json`), and start from a fresh v2.1 data directory
+(`~/nexus-gold/data-v2.1`).
 
 NXG uses eight decimal places. The example testnet has a maximum supply of
 21,000,000 NXG, a 50 NXG block reward, and a 5% treasury share. These parameters
@@ -149,6 +169,7 @@ Core endpoints:
 | `GET` | `/v1/blocks/{height}` | Retrieve a block |
 | `GET` | `/v1/explorer/blocks/{height}` | Retrieve a compact proof-safe block summary |
 | `GET` | `/v1/jobs` | List open useful-work job summaries |
+| `GET` | `/v1/jobs/fallback` | Retrieve the deterministic zero-bounty protocol fallback job |
 | `GET` | `/v1/jobs/{id}` | Retrieve one open job for proving |
 | `POST` | `/v1/blocks` | Validate, persist, and gossip a block |
 | `POST` | `/v1/transactions` | Submit a signed transfer or job |

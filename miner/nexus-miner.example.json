@@ -1,6 +1,6 @@
 {
   "node_url": "http://127.0.0.1:8080",
-  "network_name": "nexus-gold-public-testnet-v2-pqc",
+  "network_name": "nexus-gold-public-testnet-v2.1-pqc",
   "wallet_path": "~/.nexus-gold/miner-wallet.json",
   "private_input_dir": "~/nexus-gold/miner-inputs",
   "admin_token_env": "NEXUS_NODE_ADMIN_TOKEN",
