@@ -14,8 +14,9 @@ use std::{
 use clap::Parser;
 use nexus_chain::{
     commitment_seal, proof_commitment_digest, protocol_fallback_job, protocol_fallback_job_id,
-    work_target, Address, Hash, NexusProofVerifier, NexusWorkProof, PendingJobInfo, Transaction,
-    UsefulWorkVerifier, WorkClaim, WorkContext, MAX_ELF_DECODED_BYTES, MAX_ELF_INSTRUCTIONS,
+    work_target, Address, Hash, HybridPublicKey, NexusProofVerifier, NexusWorkProof,
+    PendingJobInfo, Transaction, TransactionAuth, UsefulWorkVerifier, WorkClaim, WorkContext,
+    MAX_ELF_DECODED_BYTES, MAX_ELF_INSTRUCTIONS,
 };
 use nexus_wallet::EncryptedWallet;
 use reqwest::Client;
@@ -140,6 +141,12 @@ struct StatusResponse {
     tip: Hash,
     #[serde(default = "default_work_difficulty")]
     work_difficulty: u64,
+}
+
+#[derive(Deserialize)]
+struct AccountResponse {
+    #[serde(default)]
+    registered_key: Option<HybridPublicKey>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -353,7 +360,28 @@ impl Miner {
                     return Err(error);
                 }
             };
-            if let Err(error) = self.authenticate_job_transaction(job.id, &pending, &tx) {
+            let registered_key = match tx.auth() {
+                TransactionAuth::Full(_) => None,
+                TransactionAuth::Registered { .. } => {
+                    let sender_hex = hex::encode(pending.owner.0);
+                    match get_json::<AccountResponse>(
+                        &self.client,
+                        &format!("{}/v1/accounts/{sender_hex}", self.node_url),
+                        MAX_STATUS_RESPONSE_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(account) => account.registered_key,
+                        Err(error) => {
+                            self.defer(job.id);
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            if let Err(error) =
+                self.authenticate_job_transaction(job.id, &pending, &tx, registered_key.as_ref())
+            {
                 self.defer(job.id);
                 return Err(error);
             }
@@ -420,7 +448,7 @@ impl Miner {
                 proof: claim.proof,
                 miner: hex::encode(self.miner_address.0),
             },
-            None,
+            Some(&self.admin_token),
         )
         .await
         {
@@ -479,6 +507,7 @@ impl Miner {
         expected_id: Hash,
         pending: &PendingJobInfo,
         transaction: &Transaction,
+        registered_key: Option<&HybridPublicKey>,
     ) -> Result<(), MinerError> {
         let actual_id = transaction
             .id()
@@ -489,7 +518,7 @@ impl Miner {
             ));
         }
         transaction
-            .verify_signature()
+            .verify_signature_with_key(registered_key)
             .map_err(|error| MinerError::Job(format!("invalid job signature: {error}")))?;
         let Transaction::PublishJob { payload, .. } = transaction else {
             return Err(MinerError::Job(
@@ -1031,12 +1060,41 @@ mod tests {
             bounty: 10,
         };
         assert!(miner
-            .authenticate_job_transaction(job_id, &pending, &tx)
+            .authenticate_job_transaction(job_id, &pending, &tx, None)
+            .is_ok());
+
+        let reg_tx = Transaction::signed_job_registered(
+            &owner,
+            chain_id,
+            genesis_hash,
+            pending.job.clone(),
+            10,
+            0,
+            1,
+        )
+        .unwrap();
+        let reg_job_id = reg_tx.id().unwrap();
+        let reg_pending = PendingJobInfo {
+            id: reg_job_id,
+            owner: nexus_chain::Address::from(&owner),
+            job: pending.job.clone(),
+            bounty: 10,
+        };
+        let pub_key = owner.public_key();
+        let wrong_key = nexus_chain::HybridSigningKey::from_seeds([99; 32], [100; 32]).public_key();
+        assert!(miner
+            .authenticate_job_transaction(reg_job_id, &reg_pending, &reg_tx, None)
+            .is_err());
+        assert!(miner
+            .authenticate_job_transaction(reg_job_id, &reg_pending, &reg_tx, Some(&wrong_key))
+            .is_err());
+        assert!(miner
+            .authenticate_job_transaction(reg_job_id, &reg_pending, &reg_tx, Some(&pub_key))
             .is_ok());
 
         pending.job.program = b"malicious-replacement".to_vec();
         assert!(miner
-            .authenticate_job_transaction(job_id, &pending, &tx)
+            .authenticate_job_transaction(job_id, &pending, &tx, None)
             .is_err());
 
         let witness_path = dir.path().join(format!("{}.bin", hex::encode(job_id.0)));

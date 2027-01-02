@@ -67,7 +67,7 @@
         <div class="vault-card">
           <div class="vault-header">
             <span class="pulse-dot" aria-hidden="true"></span>
-            <span>PROTOCOL v2 PIPELINE</span>
+            <span>PROTOCOL v2.1 PIPELINE</span>
             <span class="badge">TESTNET ALPHA</span>
           </div>
           <ol class="pipeline">
@@ -75,28 +75,28 @@
               <span class="step-num">01</span>
               <div>
                 <strong>Hybrid Identity Commitment</strong>
-                <p><code>SHA-256("nexus-l1:v2" || "nexus-l1:hybrid-address:v1" || pk_ed || pk_mldsa65)</code></p>
+                <p><code>SHA-256("nexus-l1:v2.1" || "nexus-l1:hybrid-address:v1" || pk_ed || pk_mldsa65)</code></p>
               </div>
             </li>
             <li>
               <span class="step-num">02</span>
               <div>
-                <strong>Dual Signature Verification</strong>
-                <p>64-byte Ed25519 + 3,309-byte ML-DSA-65 mandatory per spend</p>
+                <strong>Dual Signature &amp; Key Registry</strong>
+                <p>Ed25519 + ML-DSA-65 mandatory per spend (RFC-001 key compression after finality)</p>
               </div>
             </li>
             <li>
               <span class="step-num">03</span>
               <div>
                 <strong>Context-Bound Stwo Proof</strong>
-                <p>Bound to chain ID, genesis hash, parent, job ID &amp; miner</p>
+                <p>Bound to chain ID, genesis, parent, job ID, miner &amp; seal nonce</p>
               </div>
             </li>
             <li>
               <span class="step-num">04</span>
               <div>
-                <strong>Bounded Fork &amp; Replay Safety</strong>
-                <p>Longest valid branch, 64-block reorg cap, exclusive disk log</p>
+                <strong>Cumulative Work &amp; Finality</strong>
+                <p>Greatest cumulative <code>difficulty * active_steps</code>, monotonic 64-block finality</p>
               </div>
             </li>
           </ol>
@@ -311,8 +311,8 @@ export NEXUS_NODE_ADMIN_TOKEN="$(cat ~/nexus-gold/admin-token)"
             <div><span>Max Supply</span><strong>21,000,000 NXG</strong></div>
             <div><span>Block Issuance</span><strong>50 NXG (95% miner / 5% treasury)</strong></div>
             <div><span>Fees &amp; Bounties</span><strong>100% to winning miner</strong></div>
-            <div><span>Proof Rule (Alpha)</span><strong>Exactly 1 valid proof per block</strong></div>
-            <div><span>Fork &amp; Reorg Limit</span><strong>Longest valid branch · 64 blocks max</strong></div>
+            <div><span>Proof Rule (v2.1)</span><strong>1 valid proof + seal per block</strong></div>
+            <div><span>Fork &amp; Reorg Limit</span><strong>Max cumulative difficulty * active_steps · 64-block finality</strong></div>
           </div>
         </div>
       </div>
@@ -326,9 +326,9 @@ export NEXUS_NODE_ADMIN_TOKEN="$(cat ~/nexus-gold/admin-token)"
         </div>
       </div>
       <div class="gates-grid">
-        <article class="gate-card done"><span>READY IN v2 ALPHA</span><h3>Hybrid PQC &amp; Hardened Stack</h3><p>Dual Ed25519 + ML-DSA-65 authorization, bounded zkVM verifier, crash-safe storage, faucet ledger, explorer gateway, and isolated miner workers.</p></article>
+        <article class="gate-card done"><span>READY IN v2.1 ALPHA</span><h3>Hybrid PQC, Cumulative Work &amp; Hardened Stack</h3><p>Dual Ed25519 + ML-DSA-65 authorization with RFC-001 key compression, cumulative proof-cost fork choice, bounded zkVM verifier, crash-safe storage, faucet ledger, explorer gateway, and isolated miner workers.</p></article>
         <article class="gate-card pending"><span>IN PROGRESS</span><h3>Distributed Multi-Host Testnet</h3><p>Independent bootstrap nodes across separate hosts with TLS reverse proxies, Prometheus alerting, and long-running chaos testing.</p></article>
-        <article class="gate-card pending"><span>REQUIRED BEFORE MAINNET</span><h3>Independent Audits &amp; Legal Review</h3><p>External cryptographic/zkVM audit, cumulative proof-cost fork weighting, economic review, bug bounty program, and legal/regulatory clearance.</p></article>
+        <article class="gate-card pending"><span>REQUIRED BEFORE MAINNET</span><h3>Independent Audits &amp; Legal Review</h3><p>External cryptographic/zkVM audit, fuzzing, economic review, bug bounty program, and legal/regulatory clearance.</p></article>
       </div>
     </section>
   </main>

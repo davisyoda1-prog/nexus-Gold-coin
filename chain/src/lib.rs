@@ -728,9 +728,11 @@ impl UsefulWorkVerifier for NexusProofVerifier {
                         ),
                     )
                 })?;
+                let active_steps = u64::from(proof.proof.active_steps);
                 let mut hasher = Sha256::new();
                 hasher.update(WORK_COMMITMENT_DOMAIN);
                 hasher.update(log_size.to_le_bytes());
+                hasher.update(proof.proof.active_steps.to_le_bytes());
                 for tree in &proof.proof.stark_proof.commitments.0 {
                     hasher.update(tree.as_ref());
                 }
@@ -754,15 +756,8 @@ impl UsefulWorkVerifier for NexusProofVerifier {
                     &view,
                     nexus_core::stwo::DEFAULT_MAX_VERIFIER_LOG_SIZE,
                 )?;
-                let trace_rows = 1_u64.checked_shl(log_size).ok_or_else(|| {
-                    NexusProofError::Verification(
-                        nexus_core::stwo::VerificationError::InvalidStructure(
-                            "trace log size overflow".to_owned(),
-                        ),
-                    )
-                })?;
                 Ok(VerifiedWork {
-                    trace_rows,
+                    trace_rows: active_steps,
                     commitment_digest,
                 })
             },
@@ -779,6 +774,7 @@ pub fn proof_commitment_digest(proof: &nexus_core::stwo::Proof) -> Option<Hash> 
     let mut hasher = Sha256::new();
     hasher.update(WORK_COMMITMENT_DOMAIN);
     hasher.update(log_size.to_le_bytes());
+    hasher.update(proof.active_steps.to_le_bytes());
     for tree in &proof.stark_proof.commitments.0 {
         hasher.update(tree.as_ref());
     }
@@ -857,6 +853,7 @@ struct SnapshotPayload {
     chain_id: Hash,
     genesis_hash: Hash,
     height: Height,
+    committed_finalized_height: Height,
     tip_hash: Hash,
     balances: BTreeMap<Address, Amount>,
     nonces: BTreeMap<Address, Nonce>,
@@ -876,6 +873,7 @@ pub struct ChainSnapshot {
     chain_id: Hash,
     genesis_hash: Hash,
     height: Height,
+    committed_finalized_height: Height,
     tip_hash: Hash,
     balances: BTreeMap<Address, Amount>,
     nonces: BTreeMap<Address, Nonce>,
@@ -894,6 +892,10 @@ impl ChainSnapshot {
         self.height
     }
 
+    pub fn committed_finalized_height(&self) -> Height {
+        self.committed_finalized_height
+    }
+
     pub fn tip_hash(&self) -> Hash {
         self.tip_hash
     }
@@ -904,6 +906,7 @@ impl ChainSnapshot {
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             height: self.height,
+            committed_finalized_height: self.committed_finalized_height,
             tip_hash: self.tip_hash,
             balances: self.balances.clone(),
             nonces: self.nonces.clone(),
@@ -961,6 +964,7 @@ struct State {
     confirmed_transactions: Arc<BTreeMap<Hash, Height>>,
     total_supply: Amount,
     cumulative_work: u128,
+    committed_finalized_height: Height,
 }
 
 /// An in-memory canonical chain with deterministic state transitions.
@@ -1021,6 +1025,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             confirmed_transactions: Arc::new(BTreeMap::new()),
             total_supply,
             cumulative_work: 0,
+            committed_finalized_height: 0,
         };
         Ok(Self {
             genesis,
@@ -1038,7 +1043,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
     }
 
     pub fn finalized_height(&self) -> Height {
-        self.height().saturating_sub(self.max_reorg_depth())
+        self.state.committed_finalized_height
     }
 
     pub fn tip(&self) -> Hash {
@@ -1238,6 +1243,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         {
             prefix.apply_trusted_block(Arc::clone(block), known_work)?;
         }
+        // Finality is monotonic across shorter-but-heavier branch replacements.
+        prefix.state.committed_finalized_height = prefix
+            .state
+            .committed_finalized_height
+            .max(self.state.committed_finalized_height);
         Ok(prefix)
     }
 
@@ -1253,6 +1263,7 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             chain_id: self.genesis.config.chain_id,
             genesis_hash: self.genesis_hash,
             height: self.height(),
+            committed_finalized_height: self.state.committed_finalized_height,
             tip_hash: self.tip_hash,
             balances: (*self.state.balances).clone(),
             nonces: (*self.state.nonces).clone(),
@@ -1290,6 +1301,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         {
             return Err(ChainError::InvalidSnapshot(
                 "block count does not match snapshot height",
+            ));
+        }
+        if snapshot.committed_finalized_height > snapshot.height {
+            return Err(ChainError::InvalidSnapshot(
+                "snapshot finalized height exceeds snapshot height",
             ));
         }
         let sum_works: u128 = snapshot
@@ -1361,6 +1377,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             confirmed_transactions: Arc::new(snapshot.confirmed_transactions),
             total_supply: snapshot.total_supply,
             cumulative_work: snapshot.cumulative_work,
+            committed_finalized_height: snapshot.committed_finalized_height.max(
+                snapshot
+                    .height
+                    .saturating_sub(chain.genesis.config.max_reorg_depth),
+            ),
         };
         Ok(chain)
     }
@@ -1635,6 +1656,11 @@ impl<V: UsefulWorkVerifier> Chain<V> {
         }
 
         next.cumulative_work = next.cumulative_work.saturating_add(block_work);
+        next.committed_finalized_height = next.committed_finalized_height.max(
+            block
+                .height
+                .saturating_sub(self.genesis.config.max_reorg_depth),
+        );
         let remaining = self
             .genesis
             .config
@@ -1709,9 +1735,9 @@ impl<V: UsefulWorkVerifier> Chain<V> {
             });
         }
         let reorg_depth = self.height() - common_height;
-        if reorg_depth > max_reorg_depth {
+        if reorg_depth > max_reorg_depth || common_height < self.finalized_height() {
             return Err(ChainError::ReorgTooDeep {
-                maximum: max_reorg_depth,
+                maximum: max_reorg_depth.min(self.height().saturating_sub(self.finalized_height())),
                 actual: reorg_depth,
             });
         }
@@ -2626,6 +2652,127 @@ mod tests {
         };
         let verified = NexusProofVerifier.verify(&job, &claim, context).unwrap();
         assert!(verified.trace_rows >= 16);
+    }
+
+    #[test]
+    fn shorter_heavier_reorg_preserves_monotonic_finality_and_padding_does_not_inflate_work() {
+        let owner = key(28);
+        let owner_addr = Address::from(&owner);
+        let miner_a = Address::from(&key(29));
+        let miner_b = Address::from(&key(30));
+
+        // 1. Shorter, heavier reorg must not move finality backwards.
+        let mut cfg = genesis(owner_addr);
+        cfg.config.max_reorg_depth = 2;
+        let mut chain = Chain::new(cfg.clone(), MockVerifier).unwrap();
+        for height in 1..=5_u64 {
+            let claim = claim_for_chain(
+                &chain,
+                protocol_fallback_job_id(),
+                &protocol_fallback_job(),
+                miner_a,
+                Some(16),
+            );
+            chain
+                .mine_block(height * 15, miner_a, vec![], vec![claim])
+                .unwrap();
+        }
+        assert_eq!(chain.height(), 5);
+        assert_eq!(chain.finalized_height(), 3);
+
+        // Build a shorter-but-heavier branch forking at height 3 (length 1 -> height 4).
+        let mut heavier = chain.prefix_clone(3).unwrap();
+        let heavy_claim = claim_for_chain(
+            &heavier,
+            protocol_fallback_job_id(),
+            &protocol_fallback_job(),
+            miner_b,
+            Some(128),
+        );
+        heavier
+            .mine_block(100, miner_b, vec![], vec![heavy_claim])
+            .unwrap();
+        assert_eq!(heavier.height(), 4);
+        assert!(heavier.cumulative_work() > chain.cumulative_work());
+
+        let suffix: Vec<Block> = heavier.blocks()[3..]
+            .iter()
+            .map(|b| (**b).clone())
+            .collect();
+        let switched = chain
+            .validate_candidate_suffix(3, suffix, 2)
+            .unwrap()
+            .expect("heavier shorter branch at finalized common ancestor must win");
+        // Height fell from 5 to 4, so naive (height - 2) = 2, but finality MUST stay >= 3.
+        assert_eq!(switched.finalized_height(), 3);
+
+        // A later fork below height 3 must still be rejected even if reorg_depth == 1 <= 2.
+        let mut rollback_attempt = switched.prefix_clone(2).unwrap();
+        let rollback_claim = claim_for_chain(
+            &rollback_attempt,
+            protocol_fallback_job_id(),
+            &protocol_fallback_job(),
+            miner_a,
+            Some(512),
+        );
+        rollback_attempt
+            .mine_block(200, miner_a, vec![], vec![rollback_claim])
+            .unwrap();
+        let rollback_suffix: Vec<Block> = rollback_attempt.blocks()[2..]
+            .iter()
+            .map(|b| (**b).clone())
+            .collect();
+        assert!(matches!(
+            switched.validate_candidate_suffix(2, rollback_suffix, 2),
+            Err(ChainError::ReorgTooDeep { .. })
+        ));
+
+        // 2. VerifiedWork.trace_rows must reflect active executed steps, not padded (1 << log_size).
+        let elf_bytes = include_bytes!("../../vm/test/fib_10.elf").to_vec();
+        let real_job = Job {
+            program: elf_bytes.clone(),
+            public_input: vec![],
+            exit_code: 0,
+        };
+        let real_chain = Chain::new(cfg, NexusProofVerifier).unwrap();
+        let job_id = protocol_fallback_job_id();
+        let context = real_chain.work_context(job_id, miner_a, 0);
+        let elf1 = nexus_core::nvm::ElfFile::from_bytes(&elf_bytes).unwrap();
+        let (view1, trace1) =
+            nexus_core::nvm::k_trace(elf1, &context.associated_data(), &[], &[], 1).unwrap();
+        let proof1 = nexus_core::stwo::prove(&trace1, &view1).unwrap();
+        let padded_rows = 1_u64 << proof1.log_size[0];
+        let mut forged_proof = proof1.clone();
+        forged_proof.active_steps = padded_rows as u32;
+        let forged_claim = WorkClaim {
+            job_id,
+            nonce: 0,
+            public_output: view1.view_public_output().unwrap_or_default(),
+            proof: postcard::to_stdvec(&NexusWorkProof {
+                proof: forged_proof,
+                memory_layout: trace1.memory_layout,
+            })
+            .unwrap(),
+        };
+        assert!(NexusProofVerifier
+            .verify(&real_job, &forged_claim, context)
+            .is_err());
+
+        let claim1 = WorkClaim {
+            job_id,
+            nonce: 0,
+            public_output: view1.view_public_output().unwrap_or_default(),
+            proof: postcard::to_stdvec(&NexusWorkProof {
+                proof: proof1,
+                memory_layout: trace1.memory_layout,
+            })
+            .unwrap(),
+        };
+        let w1 = NexusProofVerifier
+            .verify(&real_job, &claim1, context)
+            .unwrap();
+        assert!(w1.trace_rows < padded_rows);
+        assert!(w1.trace_rows >= 16);
     }
 
     #[test]

@@ -109,6 +109,7 @@ pub struct Proof {
     pub stark_proof: StarkProof<Blake2sMerkleHasher>,
     pub claimed_sum: Vec<SecureField>, // one per component
     pub log_size: Vec<u32>,            // one per component
+    pub active_steps: u32,
 }
 
 impl Proof {
@@ -118,10 +119,12 @@ impl Proof {
             stark_proof,
             claimed_sum,
             log_size,
+            active_steps: _,
         } = self;
         stark_proof.size_estimate()
             + claimed_sum.len() * std::mem::size_of::<SecureField>()
             + log_size.len() * std::mem::size_of::<u32>()
+            + std::mem::size_of::<u32>()
     }
 }
 
@@ -147,6 +150,7 @@ impl<C: MachineChip + Sync> Machine<C> {
         view: &View,
     ) -> Result<Proof, ProvingError> {
         let num_steps = trace.get_num_steps();
+        let active_steps = u32::try_from(num_steps).expect("num_steps fits u32");
         let program_len = view.get_program_memory().program.len();
         let log_size =
             Self::max_log_size(&[num_steps, program_len]).max(PreprocessedTraces::MIN_LOG_SIZE);
@@ -218,6 +222,7 @@ impl<C: MachineChip + Sync> Machine<C> {
         all_log_sizes.iter().for_each(|log_size| {
             prover_channel.mix_u64(*log_size as u64);
         });
+        prover_channel.mix_u64(u64::from(active_steps));
 
         let mut tree_builder = commitment_scheme.tree_builder();
         let _preprocessed_trace_location = tree_builder.extend_evals(
@@ -304,7 +309,12 @@ impl<C: MachineChip + Sync> Machine<C> {
         let tree_span_provider = &mut TraceLocationAllocator::default();
         let main_component = MachineComponent::new(
             tree_span_provider,
-            MachineEval::<C>::new(log_size, lookup_elements.clone(), extensions_config.clone()),
+            MachineEval::<C>::new(
+                log_size,
+                lookup_elements.clone(),
+                extensions_config.clone(),
+                active_steps,
+            ),
             claimed_sum,
         );
         let ext_components: Vec<Box<dyn ComponentProver<SimdBackend>>> = extensions_iter
@@ -332,6 +342,7 @@ impl<C: MachineChip + Sync> Machine<C> {
             stark_proof: proof,
             claimed_sum: all_claimed_sums,
             log_size: all_log_sizes,
+            active_steps,
         })
     }
 
@@ -412,6 +423,7 @@ impl<C: MachineChip + Sync> Machine<C> {
             stark_proof: proof,
             claimed_sum,
             log_size: all_log_sizes,
+            active_steps,
         } = proof;
 
         if claimed_sum.len() != extensions.len() + BASE_EXTENSIONS.len() + 1 {
@@ -443,6 +455,7 @@ impl<C: MachineChip + Sync> Machine<C> {
         let extensions_iter = BASE_EXTENSIONS.iter().chain(extensions);
         Self::validate_verifier_bounds(
             &all_log_sizes,
+            active_steps,
             extensions_iter.clone(),
             program_info,
             init_memory,
@@ -469,6 +482,7 @@ impl<C: MachineChip + Sync> Machine<C> {
         all_log_sizes.iter().for_each(|log_size| {
             verifier_channel.mix_u64(*log_size as u64);
         });
+        verifier_channel.mix_u64(u64::from(active_steps));
 
         let commitment_scheme = &mut CommitmentSchemeVerifier::<Blake2sMerkleChannel>::new(config);
 
@@ -567,7 +581,12 @@ impl<C: MachineChip + Sync> Machine<C> {
         let tree_span_provider = &mut TraceLocationAllocator::default();
         let main_component = MachineComponent::new(
             tree_span_provider,
-            MachineEval::<C>::new(all_log_sizes[0], lookup_elements.clone(), extensions_config),
+            MachineEval::<C>::new(
+                all_log_sizes[0],
+                lookup_elements.clone(),
+                extensions_config,
+                active_steps,
+            ),
             claimed_sum[0],
         );
 
@@ -628,8 +647,10 @@ impl<C: MachineChip + Sync> Machine<C> {
             .expect("sizes is empty")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_verifier_bounds<'a>(
         all_log_sizes: &[u32],
+        active_steps: u32,
         extensions: impl Iterator<Item = &'a ExtensionComponent>,
         program_info: &ProgramInfo,
         init_memory: &[MemoryInitializationEntry],
@@ -647,6 +668,11 @@ impl<C: MachineChip + Sync> Machine<C> {
         let max_main_rows = 1usize
             .checked_shl(main_log_size)
             .ok_or_else(|| VerificationError::InvalidStructure("main log_size overflow".into()))?;
+        if active_steps == 0 || (active_steps as usize) > max_main_rows {
+            return Err(VerificationError::InvalidStructure(format!(
+                "invalid active_steps {active_steps} for max_main_rows {max_main_rows}"
+            )));
+        }
         if program_info.program.len() > max_main_rows {
             return Err(VerificationError::InvalidStructure(
                 "program is longer than trace size".to_string(),
@@ -743,6 +769,53 @@ mod tests {
             view.get_public_output(),
         )
         .unwrap();
+
+        assert_eq!(proof.active_steps, 6);
+        assert!((1u32 << proof.log_size[0]) > proof.active_steps);
+
+        let mut tampered_steps = proof.clone();
+        tampered_steps.active_steps += 1;
+        assert!(Machine::<BaseComponent>::verify(
+            tampered_steps,
+            view.get_program_memory(),
+            &[],
+            &[
+                view.get_public_input(),
+                view.get_ro_initial_memory(),
+                view.get_rw_initial_memory(),
+            ]
+            .concat(),
+            view.get_exit_code(),
+            view.get_public_output(),
+        )
+        .is_err());
+
+        // Real ELF proof binds active_steps strictly below padded 1 << log_size.
+        {
+            use nexus_vm::elf::ElfFile;
+            use nexus_vm::trace::k_trace;
+            let elf = ElfFile::from_bytes(include_bytes!("../../vm/test/fib_10.elf")).unwrap();
+            let (v0, t0) = k_trace(elf, &[], &[], &[], 1).unwrap();
+            let p0 = Machine::<BaseComponent>::prove(&t0, &v0).unwrap();
+            assert!(p0.active_steps < (1u32 << p0.log_size[0]));
+            assert_eq!(p0.active_steps as usize, t0.get_num_steps());
+            let mut forged = p0.clone();
+            forged.active_steps = 1u32 << p0.log_size[0];
+            assert!(Machine::<BaseComponent>::verify(
+                forged,
+                v0.get_program_memory(),
+                &[],
+                &[
+                    v0.get_public_input(),
+                    v0.get_ro_initial_memory(),
+                    v0.get_rw_initial_memory(),
+                ]
+                .concat(),
+                v0.get_exit_code(),
+                v0.get_public_output(),
+            )
+            .is_err());
+        }
 
         let mut oversized = proof.clone();
         oversized.log_size[0] = DEFAULT_MAX_VERIFIER_LOG_SIZE + 1;

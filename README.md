@@ -307,15 +307,16 @@ in cleartext. Redirects are disabled for the authenticated client.
 
 The approved public-testnet fork-choice and finality rules are specified in
 [docs/consensus.md](docs/consensus.md). The design requires exactly one verified
-useful-work proof per block, follows the longest valid branch, and locally
-finalizes blocks after 64 descendants.
+useful-work proof per block, selects the valid branch with the greatest
+cumulative verified proof cost (`difficulty * trace_rows`, which can switch to a
+shorter heavier branch), and preserves a monotonically advancing 64-block local
+finality checkpoint.
 
 This is suitable for an alpha public testnet, not a value-bearing mainnet. The
-current node implements bounded longest-valid-chain reorganization, but the
-64-block checkpoint is local deterministic finality rather than Byzantine
-finality. Mainnet additionally requires TLS termination, independent security
-and economic audits, distributed monitoring, and applicable legal and tax
-review.
+current node implements bounded cumulative-work reorganization, but the 64-block
+checkpoint is local deterministic finality rather than Byzantine finality.
+Mainnet additionally requires TLS termination, independent security and
+economic audits, distributed monitoring, and applicable legal and tax review.
 
 ### The Nexus Gold Assurance through Open Science
 

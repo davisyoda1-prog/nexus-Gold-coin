@@ -273,6 +273,7 @@ mod test {
                 LOG_SIZE,
                 lookup_elements,
                 ExtensionsConfig::default(),
+                0,
             ),
             claimed_sum,
         );

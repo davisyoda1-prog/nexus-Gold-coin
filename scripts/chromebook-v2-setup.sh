@@ -207,11 +207,20 @@ else:
     if node_cfg.get("network_name") == "nexus-gold-public-testnet-v2-pqc":
         node_cfg["network_name"] = v21_network
         node_cfg["data_dir"] = os.environ["NEXUS_DATA_DIR"]
+        if template_node["treasury_address"].startswith("REPLACE_"):
+            node_cfg["treasury_address"] = owner_addr
+        else:
+            node_cfg["treasury_address"] = template_node["treasury_address"]
+        if template_node["faucet_address"].startswith("REPLACE_"):
+            node_cfg["faucet_address"] = faucet_addr
+        else:
+            node_cfg["faucet_address"] = template_node["faucet_address"]
         node_path.write_text(json.dumps(node_cfg, indent=2) + "\n", encoding="utf-8")
 
 faucet_path = cfg / "nexus-faucet-v2.json"
+template_faucet = json.loads((repo / "faucet/nexus-faucet.example.json").read_text(encoding="utf-8"))
 if overwrite or not faucet_path.exists():
-    faucet_cfg = json.loads((repo / "faucet/nexus-faucet.example.json").read_text(encoding="utf-8"))
+    faucet_cfg = dict(template_faucet)
     if faucet_cfg["faucet_address"].startswith("REPLACE_"):
         faucet_cfg["faucet_address"] = faucet_addr
     faucet_cfg["wallet_path"] = os.environ["NEXUS_FAUCET_WALLET"]
@@ -222,7 +231,12 @@ else:
     faucet_cfg = json.loads(faucet_path.read_text(encoding="utf-8"))
     if faucet_cfg.get("network_name") == "nexus-gold-public-testnet-v2-pqc":
         faucet_cfg["network_name"] = v21_network
+        faucet_cfg["wallet_path"] = os.environ["NEXUS_FAUCET_WALLET"]
         faucet_cfg["ledger_path"] = str(cfg / "faucet-claims-v2.1.jsonl")
+        if template_faucet["faucet_address"].startswith("REPLACE_"):
+            faucet_cfg["faucet_address"] = faucet_addr
+        else:
+            faucet_cfg["faucet_address"] = template_faucet["faucet_address"]
         faucet_path.write_text(json.dumps(faucet_cfg, indent=2) + "\n", encoding="utf-8")
         os.chmod(faucet_path, 0o600)
 

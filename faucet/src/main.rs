@@ -106,7 +106,8 @@ impl FaucetConfig {
 struct Runtime {
     signing_key: HybridSigningKey,
     ledger: FaucetLedger,
-    confirmed_tip_cache: std::collections::BTreeMap<Hash, (Hash, u64)>,
+    last_verified_chain: Option<(u64, Hash)>,
+    confirmed_tip_cache: std::collections::BTreeMap<Hash, u64>,
     reconcile_cursor: usize,
 }
 
@@ -115,6 +116,7 @@ impl Runtime {
         Self {
             signing_key,
             ledger,
+            last_verified_chain: None,
             confirmed_tip_cache: std::collections::BTreeMap::new(),
             reconcile_cursor: 0,
         }
@@ -135,9 +137,16 @@ struct AppState {
 struct NodeStatus {
     chain_id: Hash,
     genesis_hash: Hash,
+    #[serde(default)]
+    height: u64,
     finalized_height: u64,
     #[serde(default)]
     tip: Hash,
+}
+
+#[derive(Deserialize)]
+struct BlockSummaryHash {
+    hash: Hash,
 }
 
 #[derive(Deserialize)]
@@ -455,6 +464,46 @@ async fn reconcile_pending_payouts(
         .error_for_status()?
         .json()
         .await?;
+
+    // Preserve cached confirmations when the node purely extends the previous tip;
+    // invalidate only on a reorg or when tip continuity cannot be confirmed.
+    let cache_valid_for_chain = if node_status.tip == Hash::default() {
+        runtime.confirmed_tip_cache.clear();
+        runtime.last_verified_chain = None;
+        false
+    } else if let Some((prev_height, prev_tip)) = runtime.last_verified_chain {
+        if prev_height == node_status.height && prev_tip == node_status.tip {
+            true
+        } else if node_status.height > prev_height && prev_height > 0 {
+            let matches_ancestor = match client
+                .get(format!("{node}/v1/explorer/blocks/{prev_height}"))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<BlockSummaryHash>()
+                    .await
+                    .is_ok_and(|summary| summary.hash == prev_tip),
+                _ => false,
+            };
+            if matches_ancestor {
+                runtime.last_verified_chain = Some((node_status.height, node_status.tip));
+                true
+            } else {
+                runtime.confirmed_tip_cache.clear();
+                runtime.last_verified_chain = Some((node_status.height, node_status.tip));
+                false
+            }
+        } else {
+            runtime.confirmed_tip_cache.clear();
+            runtime.last_verified_chain = Some((node_status.height, node_status.tip));
+            false
+        }
+    } else {
+        runtime.last_verified_chain = Some((node_status.height, node_status.tip));
+        false
+    };
+
     let pending_len = pending.len();
     let start = runtime.reconcile_cursor % pending_len;
     let mut lookups = 0usize;
@@ -462,18 +511,15 @@ async fn reconcile_pending_payouts(
     for offset in 0..pending_len {
         let index = (start + offset) % pending_len;
         let record = &pending[index];
-        if node_status.tip != Hash::default() {
-            if let Some(&(observed_tip, confirmed_height)) =
-                runtime.confirmed_tip_cache.get(&record.transaction_id)
+        if cache_valid_for_chain {
+            if let Some(&confirmed_height) = runtime.confirmed_tip_cache.get(&record.transaction_id)
             {
-                if observed_tip == node_status.tip {
-                    if confirmed_height <= node_status.finalized_height {
-                        runtime.ledger.mark_delivered(record.transaction_id)?;
-                        runtime.confirmed_tip_cache.remove(&record.transaction_id);
-                    }
-                    checked += 1;
-                    continue;
+                if confirmed_height <= node_status.finalized_height {
+                    runtime.ledger.mark_delivered(record.transaction_id)?;
+                    runtime.confirmed_tip_cache.remove(&record.transaction_id);
                 }
+                checked += 1;
+                continue;
             }
         }
         if lookups >= MAX_RECONCILE_LOOKUPS_PER_TICK {
@@ -503,7 +549,7 @@ async fn reconcile_pending_payouts(
                     } else if node_status.tip != Hash::default() {
                         runtime
                             .confirmed_tip_cache
-                            .insert(record.transaction_id, (node_status.tip, height));
+                            .insert(record.transaction_id, height);
                     }
                 }
             }
@@ -846,8 +892,10 @@ mod tests {
     struct MockNodeState {
         chain_id: Hash,
         genesis_hash: Hash,
+        height: Arc<Mutex<u64>>,
         finalized_height: Arc<Mutex<u64>>,
         tip: Arc<Mutex<Hash>>,
+        block_hashes: Arc<Mutex<std::collections::BTreeMap<u64, Hash>>>,
         status_lookups: Arc<Mutex<usize>>,
         confirmed_next_nonce: Arc<Mutex<u64>>,
         finalized_next_nonce: Arc<Mutex<u64>>,
@@ -864,8 +912,10 @@ mod tests {
         let state = MockNodeState {
             chain_id,
             genesis_hash,
+            height: Arc::new(Mutex::new(0)),
             finalized_height: Arc::new(Mutex::new(0)),
             tip: Arc::new(Mutex::new(Hash([1; 32]))),
+            block_hashes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             status_lookups: Arc::new(Mutex::new(0)),
             confirmed_next_nonce: Arc::new(Mutex::new(0)),
             finalized_next_nonce: Arc::new(Mutex::new(0)),
@@ -877,14 +927,30 @@ mod tests {
         async fn status_handler(
             axum::extract::State(st): axum::extract::State<MockNodeState>,
         ) -> Json<serde_json::Value> {
+            let height = *st.height.lock().await;
             let fin = *st.finalized_height.lock().await;
             let tip = *st.tip.lock().await;
             Json(serde_json::json!({
                 "chain_id": st.chain_id,
                 "genesis_hash": st.genesis_hash,
+                "height": height,
                 "finalized_height": fin,
                 "tip": tip,
             }))
+        }
+
+        async fn block_summary_handler(
+            axum::extract::State(st): axum::extract::State<MockNodeState>,
+            AxumPath(height): AxumPath<u64>,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            if let Some(hash) = st.block_hashes.lock().await.get(&height).copied() {
+                (StatusCode::OK, Json(serde_json::json!({ "hash": hash })))
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": "block not found" })),
+                )
+            }
         }
 
         async fn account_handler(
@@ -934,6 +1000,7 @@ mod tests {
 
         let router = Router::new()
             .route("/v1/status", get(status_handler))
+            .route("/v1/explorer/blocks/{height}", get(block_summary_handler))
             .route("/v1/accounts/{address}/pending", get(account_handler))
             .route("/v1/transactions/{id}/status", get(tx_status_handler))
             .route("/v1/transactions", post(submit_tx_handler))
@@ -1397,6 +1464,111 @@ mod tests {
             submitted[0].id().unwrap(),
             tx_ids[MAX_RECONCILE_LOOKUPS_PER_TICK]
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_confirmations_across_chain_extensions_beyond_lookup_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_id = Hash([11; 32]);
+        let genesis_hash = Hash([12; 32]);
+        let (node_url, mock, task) = start_mock_node(chain_id, genesis_hash).await;
+        let (signing_key, ledger_path, policy) = test_faucet_runtime(dir.path(), 6);
+        let mut ledger = FaucetLedger::open(&ledger_path, policy).unwrap();
+
+        let total = MAX_RECONCILE_LOOKUPS_PER_TICK + 6;
+        let mut tx_ids = Vec::with_capacity(total);
+        for nonce in 0..total {
+            let recipient = Address([nonce as u8 + 40; 32]);
+            let tx = Transaction::signed_transfer(
+                &signing_key,
+                chain_id,
+                genesis_hash,
+                recipient,
+                policy.claim_amount,
+                10,
+                nonce as u64,
+            )
+            .unwrap();
+            let tx_id = tx.id().unwrap();
+            tx_ids.push(tx_id);
+            ledger
+                .append(ClaimRecord {
+                    timestamp: 100 + nonce as u64,
+                    client_ip: "203.0.113.60".parse().unwrap(),
+                    recipient,
+                    amount: policy.claim_amount,
+                    transaction_id: tx_id,
+                    delivered: false,
+                    transaction: Some(tx),
+                })
+                .unwrap();
+            mock.tx_statuses
+                .lock()
+                .await
+                .insert(tx_id, ("confirmed".into(), Some(2)));
+        }
+
+        let tip2 = Hash([20; 32]);
+        let tip3 = Hash([21; 32]);
+        *mock.height.lock().await = 2;
+        *mock.finalized_height.lock().await = 1;
+        *mock.tip.lock().await = tip2;
+        mock.block_hashes.lock().await.insert(2, tip2);
+        *mock.confirmed_next_nonce.lock().await = total as u64;
+
+        let mut runtime = Runtime::new(signing_key, ledger);
+        let client = reqwest::Client::new();
+
+        // Pass 1 caches 24 confirmed entries, then Pass 2 caches the remaining 6.
+        let err = reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+
+        let lookups_before_ext = *mock.status_lookups.lock().await;
+        // Extend the chain cleanly to height 3 (finalizing height 2) without a reorg.
+        *mock.height.lock().await = 3;
+        *mock.finalized_height.lock().await = 2;
+        *mock.tip.lock().await = tip3;
+        mock.block_hashes.lock().await.insert(3, tip3);
+
+        // Must preserve cached confirmations, settle all 30 claims without 503, and issue 0 extra /status lookups.
+        reconcile_pending_payouts(
+            &client,
+            &node_url,
+            Address::from(&runtime.signing_key),
+            chain_id,
+            genesis_hash,
+            1_000_000,
+            10,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*mock.status_lookups.lock().await, lookups_before_ext);
+        assert!(runtime.ledger.pending_payouts().is_empty());
         task.abort();
     }
 }

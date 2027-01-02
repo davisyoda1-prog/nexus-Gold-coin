@@ -10,6 +10,7 @@ deploy/docker-compose/backups
 nexus-node.json
 *.proof
 *.elf
+!vm/test/fib_10.elf
 *.zst
 benchmarks/results
 benchmarks/graphs

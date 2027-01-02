@@ -26,9 +26,10 @@ use axum::{
 };
 use nexus_chain::{
     commitment_seal, protocol_fallback_job, protocol_fallback_job_id, Address, Block, Chain,
-    ChainConfig, ChainError, ChainSnapshot, Genesis, Hash, Job, NexusProofVerifier, PendingJobInfo,
-    Transaction, TransactionAuth, UsefulWorkVerifier, WorkClaim, DEFAULT_MINIMUM_TRACE_ROWS,
-    DEFAULT_MINIMUM_WORK_DIFFICULTY, DEFAULT_TARGET_BLOCK_SECONDS,
+    ChainConfig, ChainError, ChainSnapshot, Genesis, Hash, HybridPublicKey, Job,
+    NexusProofVerifier, PendingJobInfo, Transaction, TransactionAuth, UsefulWorkVerifier,
+    WorkClaim, DEFAULT_MINIMUM_TRACE_ROWS, DEFAULT_MINIMUM_WORK_DIFFICULTY,
+    DEFAULT_TARGET_BLOCK_SECONDS,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,6 +62,7 @@ const MAX_MEMPOOL_BYTES_PER_SENDER: usize = 4 * 1024 * 1024;
 const MAX_TRANSACTION_POOL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORK_POOL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORK_PER_JOB: usize = 16;
+const MAX_AUTHENTICATED_FALLBACK_SLOTS: usize = 8;
 const MAX_WORK_PER_MINER: usize = 64;
 const MAX_MEMPOOL_RESPONSE_ITEMS: usize = 200;
 const MAX_MEMPOOL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -378,12 +380,15 @@ impl BlockStore {
         replay_from_genesis: bool,
     ) -> Result<(Chain<V>, Chain<V>), NodeError> {
         let blocks = self.read_all_blocks()?;
-        let finalized_height = (blocks.len() as u64).saturating_sub(genesis.config.max_reorg_depth);
+        let natural_finalized =
+            (blocks.len() as u64).saturating_sub(genesis.config.max_reorg_depth);
         if !replay_from_genesis {
             if let Some(snapshot) = self.load_snapshot() {
                 let snap_height = snapshot.height() as usize;
+                let effective_finalized =
+                    natural_finalized.max(snapshot.committed_finalized_height());
                 if snapshot.height() > 0
-                    && snapshot.height() <= finalized_height
+                    && snapshot.height() <= effective_finalized
                     && snap_height <= blocks.len()
                 {
                     let prefix = blocks[..snap_height].to_vec();
@@ -395,7 +400,7 @@ impl BlockStore {
                     ) {
                         Ok(mut chain) => {
                             let mut finalized_chain = None;
-                            if (snap_height as u64) == finalized_height {
+                            if (snap_height as u64) == effective_finalized {
                                 finalized_chain = Some(chain.clone());
                             }
                             for (offset, block) in
@@ -403,7 +408,7 @@ impl BlockStore {
                             {
                                 chain.replay_block(block)?;
                                 let height = (snap_height + offset + 1) as u64;
-                                if height == finalized_height {
+                                if height == effective_finalized {
                                     finalized_chain = Some(chain.clone());
                                 }
                             }
@@ -415,7 +420,7 @@ impl BlockStore {
                             );
                             let finalized = match finalized_chain {
                                 Some(finalized) => finalized,
-                                None => chain.prefix_clone(finalized_height)?,
+                                None => chain.prefix_clone(effective_finalized)?,
                             };
                             return Ok((chain, finalized));
                         }
@@ -427,20 +432,20 @@ impl BlockStore {
             }
         }
         let mut chain = Chain::new(genesis, verifier)?;
-        let mut finalized_chain = if finalized_height == 0 {
+        let mut finalized_chain = if natural_finalized == 0 {
             Some(chain.clone())
         } else {
             None
         };
         for (index, block) in blocks.into_iter().enumerate() {
             chain.replay_block(block)?;
-            if (index as u64 + 1) == finalized_height {
+            if (index as u64 + 1) == natural_finalized {
                 finalized_chain = Some(chain.clone());
             }
         }
         let finalized = match finalized_chain {
             Some(finalized) => finalized,
-            None => chain.prefix_clone(finalized_height)?,
+            None => chain.prefix_clone(natural_finalized)?,
         };
         Ok((chain, finalized))
     }
@@ -885,15 +890,19 @@ impl TransactionPool {
 struct WorkEntry {
     claim: WorkClaim,
     bytes: usize,
+    authenticated: bool,
+    seq: u64,
 }
 
 #[derive(Default)]
 struct WorkPool {
     entries: BTreeMap<(Hash, Address, Hash), WorkEntry>,
     total_bytes: usize,
+    next_seq: u64,
 }
 
 impl WorkPool {
+    #[cfg(test)]
     fn insert(
         &mut self,
         job_id: Hash,
@@ -901,8 +910,21 @@ impl WorkPool {
         parent: Hash,
         claim: WorkClaim,
     ) -> Result<(), NodeError> {
+        self.insert_with_auth(job_id, miner, parent, claim, false)
+    }
+
+    fn insert_with_auth(
+        &mut self,
+        job_id: Hash,
+        miner: Address,
+        parent: Hash,
+        claim: WorkClaim,
+        authenticated: bool,
+    ) -> Result<(), NodeError> {
         let bytes = postcard::to_stdvec(&claim)?.len();
         let key = (job_id, miner, parent);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         if let Some(existing) = self.entries.get(&key) {
             let new_total = self
                 .total_bytes
@@ -914,19 +936,64 @@ impl WorkPool {
                     "work mempool byte budget is full".into(),
                 ));
             }
+            let keep_auth = existing.authenticated || authenticated;
             self.total_bytes = new_total;
-            self.entries.insert(key, WorkEntry { claim, bytes });
+            self.entries.insert(
+                key,
+                WorkEntry {
+                    claim,
+                    bytes,
+                    authenticated: keep_auth,
+                    seq,
+                },
+            );
             return Ok(());
         }
-        let job_claims = self
-            .entries
-            .keys()
-            .filter(|(j, _, p)| *j == job_id && *p == parent)
-            .count();
-        if job_claims >= MAX_WORK_PER_JOB {
-            return Err(NodeError::Capacity(
-                "per-job work mempool limit exceeded".into(),
-            ));
+        let is_fallback = job_id == protocol_fallback_job_id();
+        let mut evicted_key = None;
+        if is_fallback {
+            if authenticated {
+                let auth_claims = self
+                    .entries
+                    .iter()
+                    .filter(|((j, _, p), entry)| {
+                        *j == job_id && *p == parent && entry.authenticated
+                    })
+                    .count();
+                if auth_claims >= MAX_AUTHENTICATED_FALLBACK_SLOTS {
+                    return Err(NodeError::Capacity(
+                        "authenticated fallback work mempool limit exceeded".into(),
+                    ));
+                }
+            } else {
+                let unauth_claims: Vec<_> = self
+                    .entries
+                    .iter()
+                    .filter(|((j, _, p), entry)| {
+                        *j == job_id && *p == parent && !entry.authenticated
+                    })
+                    .map(|(k, entry)| (*k, entry.seq, entry.bytes))
+                    .collect();
+                if unauth_claims.len() >= MAX_WORK_PER_JOB {
+                    // Evict oldest unauthenticated fallback claim so public spam cannot permanently lock out others.
+                    if let Some((oldest_key, _, _)) =
+                        unauth_claims.into_iter().min_by_key(|(_, seq, _)| *seq)
+                    {
+                        evicted_key = Some(oldest_key);
+                    }
+                }
+            }
+        } else {
+            let job_claims = self
+                .entries
+                .keys()
+                .filter(|(j, _, p)| *j == job_id && *p == parent)
+                .count();
+            if job_claims >= MAX_WORK_PER_JOB {
+                return Err(NodeError::Capacity(
+                    "per-job work mempool limit exceeded".into(),
+                ));
+            }
         }
         let miner_claims = self.entries.keys().filter(|(_, m, _)| *m == miner).count();
         if miner_claims >= MAX_WORK_PER_MINER {
@@ -934,11 +1001,19 @@ impl WorkPool {
                 "per-miner work mempool limit exceeded".into(),
             ));
         }
-        if self.entries.len() >= MAX_MEMPOOL_ITEMS {
+        let effective_len = self
+            .entries
+            .len()
+            .saturating_sub(usize::from(evicted_key.is_some()));
+        if effective_len >= MAX_MEMPOOL_ITEMS {
             return Err(NodeError::Capacity("work mempool is full".into()));
         }
+        let evicted_bytes = evicted_key
+            .and_then(|k| self.entries.get(&k).map(|entry| entry.bytes))
+            .unwrap_or(0);
         let new_total = self
             .total_bytes
+            .saturating_sub(evicted_bytes)
             .checked_add(bytes)
             .ok_or_else(|| NodeError::Capacity("work pool capacity exceeded".into()))?;
         if new_total > MAX_WORK_POOL_BYTES {
@@ -946,8 +1021,19 @@ impl WorkPool {
                 "work mempool byte budget is full".into(),
             ));
         }
+        if let Some(k) = evicted_key {
+            self.entries.remove(&k);
+        }
         self.total_bytes = new_total;
-        self.entries.insert(key, WorkEntry { claim, bytes });
+        self.entries.insert(
+            key,
+            WorkEntry {
+                claim,
+                bytes,
+                authenticated,
+                seq,
+            },
+        );
         Ok(())
     }
 
@@ -1200,6 +1286,18 @@ impl Node {
         Ok(id)
     }
 
+    fn is_admin_authorized(&self, headers: &HeaderMap) -> bool {
+        let Some(expected) = self.inner.admin_token_hash else {
+            return false;
+        };
+        let provided = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(hash_admin_token);
+        provided.is_some_and(|provided| bool::from(expected.ct_eq(&provided)))
+    }
+
     fn authorize(&self, headers: &HeaderMap) -> Result<(), ApiError> {
         let Some(expected) = self.inner.admin_token_hash else {
             return Ok(());
@@ -1324,9 +1422,11 @@ impl Node {
                 return Ok(false);
             }
             let reorg_depth = chain.height().saturating_sub(common_height);
-            if reorg_depth > chain.max_reorg_depth() {
+            if reorg_depth > chain.max_reorg_depth() || common_height < chain.finalized_height() {
                 return Err(NodeError::Chain(ChainError::ReorgTooDeep {
-                    maximum: chain.max_reorg_depth(),
+                    maximum: chain
+                        .max_reorg_depth()
+                        .min(chain.height().saturating_sub(chain.finalized_height())),
                     actual: reorg_depth,
                 }));
             }
@@ -1689,6 +1789,7 @@ impl Node {
             local_chain_id,
             local_genesis,
             max_reorg,
+            local_finalized_height,
             local_cumulative_work,
         ) = match self.lock_chain() {
             Ok(chain) => (
@@ -1697,6 +1798,7 @@ impl Node {
                 chain.chain_id(),
                 chain.genesis_hash(),
                 chain.max_reorg_depth(),
+                chain.finalized_height(),
                 chain.cumulative_work(),
             ),
             Err(_) => return,
@@ -1709,7 +1811,13 @@ impl Node {
         if local_cumulative_work >= remote_cumulative_work {
             return;
         }
-        let min_common = local_height.saturating_sub(max_reorg);
+        let min_common = local_height
+            .saturating_sub(max_reorg)
+            .max(local_finalized_height);
+        if remote.height < min_common {
+            self.record_finality_conflict(peer, remote.height, local_height, max_reorg);
+            return;
+        }
         let mut common_height = local_height.min(remote.height);
         while common_height > 0 {
             let Some(remote_hash) = self.fetch_remote_block_hash(peer, common_height).await else {
@@ -1734,7 +1842,9 @@ impl Node {
             }
             common_height -= 1;
         }
-        if local_height.saturating_sub(common_height) > max_reorg {
+        if local_height.saturating_sub(common_height) > max_reorg
+            || common_height < local_finalized_height
+        {
             self.record_finality_conflict(peer, remote.height, local_height, max_reorg);
             return;
         }
@@ -1867,7 +1977,7 @@ impl Node {
             let Ok(store) = self.lock_store() else {
                 return;
             };
-            let finalized_height = chain.height().saturating_sub(chain.max_reorg_depth());
+            let finalized_height = chain.finalized_height();
             if finalized_height == 0 || finalized_height <= store.last_snapshot_height {
                 return;
             }
@@ -2267,7 +2377,7 @@ async fn status(State(node): State<Node>) -> ApiResult<StatusResponse> {
             chain_id: chain.chain_id(),
             genesis_hash: chain.genesis_hash(),
             height: chain.height(),
-            finalized_height: chain.height().saturating_sub(chain.max_reorg_depth()),
+            finalized_height: chain.finalized_height(),
             tip: chain.tip(),
             total_supply: chain.total_supply(),
             cumulative_work: chain.cumulative_work().to_string(),
@@ -2302,6 +2412,8 @@ pub struct AccountResponse {
     pub key_registered: bool,
     #[serde(default)]
     pub key_finalized: bool,
+    #[serde(default)]
+    pub registered_key: Option<HybridPublicKey>,
 }
 
 async fn account(
@@ -2312,12 +2424,14 @@ async fn account(
     let query_node = node.clone();
     let response = run_blocking(&node, move || {
         let chain = query_node.lock_chain()?;
+        let registered_key = chain.registered_key(parsed).cloned();
         Ok(AccountResponse {
             address: hex::encode(parsed.0),
             balance: chain.balance(parsed),
             next_nonce: chain.next_nonce(parsed),
-            key_registered: chain.registered_key(parsed).is_some(),
+            key_registered: registered_key.is_some(),
             key_finalized: chain.is_key_finalized(parsed),
+            registered_key,
         })
     })
     .await?;
@@ -2349,7 +2463,7 @@ async fn account_pending(
         let chain = query_node.lock_chain()?;
         let confirmed_balance = chain.balance(parsed);
         let confirmed_next_nonce = chain.next_nonce(parsed);
-        let finalized_height = chain.height().saturating_sub(chain.max_reorg_depth());
+        let finalized_height = chain.finalized_height();
         let unfinalized_tx_count = chain
             .blocks()
             .get(finalized_height as usize..)
@@ -2957,8 +3071,10 @@ struct SubmitWorkRequest {
 
 async fn submit_work(
     State(node): State<Node>,
+    headers: HeaderMap,
     Json(request): Json<SubmitWorkRequest>,
 ) -> ApiResult<HashResponse> {
+    let authenticated = node.is_admin_authorized(&headers);
     let miner = parse_address(&request.miner)?;
     let claim = WorkClaim {
         job_id: request.job_id,
@@ -3045,7 +3161,7 @@ async fn submit_work(
             return Err(NodeError::Chain(ChainError::JobUnavailable(job_id)));
         }
         let mut work = query_node.lock_work()?;
-        work.insert(job_id, miner, context.parent, claim)?;
+        work.insert_with_auth(job_id, miner, context.parent, claim, authenticated)?;
         query_node
             .inner
             .metrics
@@ -4371,6 +4487,7 @@ mod tests {
             }
             let error = submit_work(
                 State(node.clone()),
+                HeaderMap::new(),
                 Json(SubmitWorkRequest {
                     job_id: Hash([0; 32]),
                     nonce: 0,
@@ -6056,5 +6173,86 @@ mod tests {
         assert_eq!(final_status.height, 2);
         assert!(final_status.cumulative_work.parse::<u128>().unwrap() >= 32);
         server.abort();
+    }
+
+    #[test]
+    fn fallback_work_pool_evicts_unauthenticated_and_protects_authenticated_slots() {
+        let mut pool = WorkPool::default();
+        let fallback_id = protocol_fallback_job_id();
+        let parent = Hash([7; 32]);
+
+        // Fill all 16 unauthenticated fallback slots with distinct miners.
+        for i in 0..MAX_WORK_PER_JOB {
+            pool.insert_with_auth(
+                fallback_id,
+                Address([i as u8 + 1; 32]),
+                parent,
+                WorkClaim {
+                    job_id: fallback_id,
+                    nonce: i as u64,
+                    public_output: vec![],
+                    proof: vec![1],
+                },
+                false,
+            )
+            .unwrap();
+        }
+
+        // A new unauthenticated miner must still succeed by evicting the oldest unauthenticated entry.
+        let late_public = Address([99; 32]);
+        pool.insert_with_auth(
+            fallback_id,
+            late_public,
+            parent,
+            WorkClaim {
+                job_id: fallback_id,
+                nonce: 99,
+                public_output: vec![],
+                proof: vec![1],
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!pool
+            .entries
+            .contains_key(&(fallback_id, Address([1; 32]), parent)));
+        assert!(pool
+            .entries
+            .contains_key(&(fallback_id, late_public, parent)));
+
+        // An authenticated local miner must succeed even when all 16 unauthenticated slots are occupied,
+        // and subsequent unauthenticated spam must never evict the authenticated entry.
+        let local_miner = Address([200; 32]);
+        pool.insert_with_auth(
+            fallback_id,
+            local_miner,
+            parent,
+            WorkClaim {
+                job_id: fallback_id,
+                nonce: 1000,
+                public_output: vec![],
+                proof: vec![2],
+            },
+            true,
+        )
+        .unwrap();
+        for i in 120..145_u8 {
+            pool.insert_with_auth(
+                fallback_id,
+                Address([i; 32]),
+                parent,
+                WorkClaim {
+                    job_id: fallback_id,
+                    nonce: i as u64,
+                    public_output: vec![],
+                    proof: vec![1],
+                },
+                false,
+            )
+            .unwrap();
+        }
+        assert!(pool
+            .entries
+            .contains_key(&(fallback_id, local_miner, parent)));
     }
 }
