@@ -29,8 +29,8 @@ fn test_benchmark_fib_powers() {
     // Inputs corresponding to step count powers of 2 from 2^12 to 2^19.
     let inputs = vec![1, 8, 21, 38, 67, 146, 271, 546];
     let results_file = get_timestamped_filename("fib_powers");
-    for mut input in inputs {
-        let public_input_bytes = to_allocvec_cobs(&mut input).unwrap();
+    for input in inputs {
+        let public_input_bytes = to_allocvec_cobs(&input).unwrap();
         run_benchmark::<u32>(
             "../examples/src/bin/fib_input",
             "-C opt-level=3",
@@ -49,8 +49,8 @@ fn test_benchmark_keccak_powers() {
     // Inputs corresponding to step count powers of 2 from 2^15 to 2^19.
     let inputs = vec![0, 1, 3, 7, 15];
     let results_file = get_timestamped_filename("keccak_powers");
-    for mut input in inputs {
-        let public_input_bytes = to_allocvec_cobs(&mut input).unwrap();
+    for input in inputs {
+        let public_input_bytes = to_allocvec_cobs(&input).unwrap();
         run_benchmark::<u32>(
             "../examples/src/bin/keccak_input",
             "-C opt-level=3",

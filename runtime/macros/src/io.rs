@@ -163,7 +163,7 @@ pub(crate) fn handle_input(
                     (Some(name), p)
                 } else {
                     let got = attr_args.get(0).unwrap().to_token_stream().to_string();
-                    return stream_error(expr, format!("Expected input variable, got {}.", got));
+                    return stream_error(expr, format!("Expected input variable, got {got}."));
                 }
             } else if let Path(id) = attr_args.get(0).unwrap() {
                 let mut p: Punctuated<Expr, Comma> = Punctuated::new();
@@ -173,7 +173,7 @@ pub(crate) fn handle_input(
                 let got = attr_args.get(0).unwrap().to_token_stream().to_string();
                 return stream_error(
                     &attr_args,
-                    format!("Expected a tuple of input types, got type {}.", got),
+                    format!("Expected a tuple of input types, got type {got}."),
                 );
             }
         }
@@ -189,7 +189,7 @@ pub(crate) fn handle_input(
         };
         return stream_error(
             &attr_args,
-            format!("Expected at least one {}.", input_type_label),
+            format!("Expected at least one {input_type_label}."),
         );
     }
 
@@ -202,7 +202,7 @@ pub(crate) fn handle_input(
             }
             let name = id.path.segments.get(0).unwrap().ident.clone();
             if public_inputs.contains(&name) {
-                return stream_error(&attr_args, format!("Duplicate public input: {}.", name));
+                return stream_error(&attr_args, format!("Duplicate public input: {name}."));
             }
             public_inputs.insert(name);
         } else {
@@ -247,8 +247,7 @@ pub(crate) fn handle_input(
         return stream_error(
             &sig.inputs,
             format!(
-                "Provided public input does not appear in the function signature: {}",
-                input_list
+                "Provided public input does not appear in the function signature: {input_list}"
             ),
         );
     }

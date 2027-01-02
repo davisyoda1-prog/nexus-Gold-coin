@@ -137,6 +137,9 @@ impl MachineChip for SyscallChip {
             }
         }
 
+        // Enforce is_sys_halt only occurs on an actual ECALL/EBREAK instruction row.
+        eval.add_constraint((E::F::one() - is_type_sys.clone()) * is_sys_halt.clone());
+
         // Enforce that one flag is set
         // is_type_sys・(is_sys_debug + is_sys_halt + is_sys_priv_input + is_sys_cycle_count + is_sys_stack_reset + is_sys_heap_reset - 1) = 0
         eval.add_constraint(

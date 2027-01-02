@@ -13,7 +13,7 @@ pub type TimingState = std::time::Instant;
 /// Gets a timestamped version of a filename by appending timestamp and .csv extension.
 pub fn get_timestamped_filename(base_name: &str) -> String {
     let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    format!("{}_{}.csv", base_name, timestamp)
+    format!("{base_name}_{timestamp}.csv")
 }
 
 /// Records benchmark results to a CSV file in the results directory.
@@ -30,7 +30,7 @@ pub fn record_benchmark_results(result: &BenchmarkResult, filename: &str) {
         writeln!(file, "{}", BenchmarkResult::csv_header()).expect("Failed to write CSV header");
     }
 
-    writeln!(file, "{}", result).expect("Failed to write benchmark results");
+    writeln!(file, "{result}").expect("Failed to write benchmark results");
 }
 
 /// Start timing and return resource usage.

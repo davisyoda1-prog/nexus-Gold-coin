@@ -2,10 +2,6 @@
 #[cfg(feature = "legacy-hypernova")]
 pub mod hypernova;
 
-/// Experimental interface into proving with [Jolt](https://jolt.a16zcrypto.com/).
-#[cfg(feature = "legacy-jolt")]
-pub mod jolt;
-
 /// Interface into proving with [Nova](https://eprint.iacr.org/2021/370).
 #[cfg(feature = "legacy-nova")]
 pub mod nova;

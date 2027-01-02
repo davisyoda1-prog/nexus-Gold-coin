@@ -787,9 +787,21 @@ impl LinearEmulator {
         // Reminder!: Add feature flag to control pre-populating output memory.
         // This allows flexibility in the consistency argument used by the prover.
 
+        let len_word = emulator_harvard
+            .input_memory
+            .segment_bytes(0, Some(WORD_SIZE as u32));
+        let original_len = len_word.try_into().map(u32::from_le_bytes).unwrap_or(0);
+        let max_input_end = WORD_SIZE as u32
+            + emulator_harvard
+                .input_memory
+                .segment_bytes(WORD_SIZE as u32, None)
+                .len() as u32;
+        let clamped_end = (WORD_SIZE as u32)
+            .saturating_add(original_len)
+            .min(max_input_end);
         let public_input = emulator_harvard
             .input_memory
-            .segment_bytes(WORD_SIZE as u32, None); // exclude the first word which is the length
+            .segment_bytes(WORD_SIZE as u32, Some(clamped_end)); // preserve exact unpadded length
         let output_memory_byte_len = emulator_harvard.output_memory.bytes_spanned();
 
         // Replace custom instructions `rin` and `wou` with `lw` and `sw`.
@@ -1263,9 +1275,7 @@ impl Emulator for LinearEmulator {
             memory_layout: Some(self.memory_layout),
             debug_logs,
             program_memory: ProgramInfo {
-                // todo: this likely isn't robust, we need to rely on elf.entry,
-                //       but it seems to be working with the current runtime
-                initial_pc: self.memory_layout.program_start(),
+                initial_pc: self.executor.entrypoint,
                 program: self
                     .memory
                     .segment_words(
@@ -1470,5 +1480,31 @@ mod tests {
             res.unwrap_err().source,
             VMErrorKind::UndefinedInstruction(op)
         );
+    }
+
+    #[test]
+    #[serial]
+    fn test_from_harvard_preserves_unaligned_public_input_length() {
+        let elf_file = read_testing_elf_from_path!("/test/fib_10.elf");
+        let public_input = [0x11_u8, 0x22, 0x33];
+        let mut harvard = HarvardEmulator::from_elf(&elf_file, &public_input, &[]);
+        assert_eq!(
+            harvard.execute(false).unwrap_err().source,
+            VMErrorKind::VMExited(0)
+        );
+        let linear = LinearEmulator::from_harvard(&harvard, elf_file, &[], &[]).unwrap();
+
+        let input_segment = linear
+            .memory
+            .segment_bytes(
+                linear.public_input_index,
+                linear.memory_layout.public_input_start(),
+                Some(linear.memory_layout.public_input_end()),
+            )
+            .unwrap();
+        assert_eq!(input_segment.len(), 2 * WORD_SIZE);
+        assert_eq!(&input_segment[..WORD_SIZE], &3_u32.to_le_bytes());
+        assert_eq!(&input_segment[WORD_SIZE..WORD_SIZE + 3], &public_input);
+        assert_eq!(input_segment[WORD_SIZE + 3], 0);
     }
 }

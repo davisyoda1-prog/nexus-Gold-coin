@@ -15,6 +15,7 @@ pub use crate::chips::{
     custom::keccak_lookups::{
         BitNotAndLookupElements as KeccakBitNotAndLookupElements,
         BitRotateLookupElements as KeccakBitRotateLookupElements,
+        ExecutionLookupElements as KeccakExecutionLookupElements,
         StateLookupElements as KeccakStateLookupElements,
         XorLookupElements as KeccakXorLookupElements,
     },
@@ -48,6 +49,7 @@ register_relation! {
         KeccakXorLookupElements,
         KeccakBitNotAndLookupElements,
         KeccakStateLookupElements,
+        KeccakExecutionLookupElements,
         KeccakBitRotateLookupElements,
     };
     pub(crate) trait RegisteredLookupBound {}
@@ -69,6 +71,10 @@ impl AllLookupElements {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn contains<T: 'static>(&self) -> bool {
+        self.0.contains_key(&TypeId::of::<T>())
     }
 }
 

@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="description" content="Nexus Gold — Proof-of-Useful-Work Layer 1 with hybrid Ed25519 and NIST FIPS 204 ML-DSA-65 post-quantum transaction authorization.">
+  <title>Nexus Gold — Proof-of-Useful-Work &amp; Hybrid PQC Network</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="ambient-grid" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="Nexus Gold home">
+        <svg class="brand-mark" viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+          <defs>
+            <linearGradient id="nxg-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#ffe28a"/>
+              <stop offset="55%" stop-color="#f5b83d"/>
+              <stop offset="100%" stop-color="#c47f14"/>
+            </linearGradient>
+          </defs>
+          <polygon points="20,2 36,11 36,29 20,38 4,29 4,11" fill="none" stroke="url(#nxg-gold)" stroke-width="2.2"/>
+          <polygon points="20,8 30,14 30,26 20,32 10,26 10,14" fill="rgba(245,184,61,0.12)" stroke="url(#nxg-gold)" stroke-width="1.4"/>
+          <path d="M14 25V15l12 10V15" fill="none" stroke="#fff3cf" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="brand-text">
+          <strong>NEXUS GOLD</strong>
+          <small>PUBLIC TESTNET v2 · HYBRID PQC</small>
+        </span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#telemetry">Explorer</a>
+        <a href="#architecture">Security</a>
+        <a href="#operators">Operators</a>
+        <a href="#roadmap">Mainnet Gates</a>
+        <a class="nav-cta" href="https://github.com/davisyoda1-prog/nexus-Gold-coin" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero container">
+      <div class="hero-copy">
+        <p class="eyebrow">PROOF OF USEFUL WORK · NIST FIPS 204 ML-DSA-65 + ED25519</p>
+        <h1>Verifiable compute.<br><span>Post-quantum ready.</span></h1>
+        <p class="lead">
+          Nexus Gold is an experimental Layer 1 where miners earn issuance and bounties by proving real RISC-V zkVM programs with Stwo—not wasting hash power—and every transaction requires dual classical and post-quantum signatures.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#telemetry">Open Live Explorer</a>
+          <a class="btn btn-secondary" href="#operators">Deploy Testnet v2</a>
+        </div>
+        <dl class="hero-specs">
+          <div><dt>Authorization</dt><dd>Ed25519 + ML-DSA-65</dd></div>
+          <div><dt>Useful Work</dt><dd>Nexus Stwo zkVM</dd></div>
+          <div><dt>Supply Cap</dt><dd>21,000,000 NXG</dd></div>
+          <div><dt>Local Finality</dt><dd>64-Block Checkpoint</dd></div>
+        </dl>
+      </div>
+
+      <aside class="hero-visual" aria-label="Protocol signature pipeline">
+        <div class="vault-card">
+          <div class="vault-header">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span>PROTOCOL v2.1 PIPELINE</span>
+            <span class="badge">TESTNET ALPHA</span>
+          </div>
+          <ol class="pipeline">
+            <li>
+              <span class="step-num">01</span>
+              <div>
+                <strong>Hybrid Identity Commitment</strong>
+                <p><code>SHA-256("nexus-l1:v2.1" || "nexus-l1:hybrid-address:v1" || pk_ed || pk_mldsa65)</code></p>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">02</span>
+              <div>
+                <strong>Dual Signature &amp; Key Registry</strong>
+                <p>Ed25519 + ML-DSA-65 mandatory per spend (RFC-001 key compression after finality)</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">03</span>
+              <div>
+                <strong>Context-Bound Stwo Proof</strong>
+                <p>Bound to chain ID, genesis, parent, job ID, miner &amp; seal nonce</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">04</span>
+              <div>
+                <strong>Cumulative Work &amp; Finality</strong>
+                <p>Greatest cumulative <code>difficulty * active_steps</code>, monotonic 64-block finality</p>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </aside>
+    </section>
+
+    <section id="telemetry" class="section container" aria-labelledby="telemetry-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">LIVE NETWORK CONSOLE</p>
+          <h2 id="telemetry-title">Explorer &amp; Testnet Faucet</h2>
+        </div>
+        <div class="status-pill" id="connection-status" data-state="idle">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connection-text">Awaiting explorer endpoint</span>
+        </div>
+      </div>
+
+      <form id="endpoint-form" class="endpoint-bar" autocomplete="off">
+        <label for="endpoint-input">Explorer Gateway URL (HTTPS public proxy or local <code>http://127.0.0.1:8081</code>)</label>
+        <div class="endpoint-controls">
+          <input id="endpoint-input" type="url" inputmode="url" spellcheck="false" placeholder="https://explorer.your-domain.example or http://127.0.0.1:8081">
+          <button type="submit" class="btn btn-primary">Connect</button>
+          <button type="button" id="refresh-btn" class="btn btn-secondary">Refresh</button>
+          <button type="button" id="disconnect-btn" class="btn btn-ghost">Disconnect</button>
+        </div>
+        <p id="endpoint-hint" class="muted">
+          GitHub Pages serves static assets over HTTPS. Enter your TLS reverse-proxied <code>nexus-explorer</code> URL to stream live blocks, open jobs, balances, and faucet claims. Never connect directly to administrative node routes.
+        </p>
+      </form>
+
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <h3>Chain Height</h3>
+          <strong id="kpi-height">—</strong>
+          <span id="kpi-tip" class="mono muted">Tip: —</span>
+        </article>
+        <article class="kpi-card">
+          <h3>Finalized Height</h3>
+          <strong id="kpi-finalized">—</strong>
+          <span class="muted">64-block local checkpoint</span>
+        </article>
+        <article class="kpi-card">
+          <h3>Circulating Supply</h3>
+          <strong id="kpi-supply">—</strong>
+          <div class="progress-track" aria-hidden="true"><div id="supply-bar" class="progress-fill"></div></div>
+        </article>
+        <article class="kpi-card">
+          <h3>Peers &amp; Mempool</h3>
+          <strong id="kpi-peers">—</strong>
+          <span id="kpi-mempool" class="muted">Pending tx: — · work: —</span>
+        </article>
+      </div>
+
+      <div class="explorer-split">
+        <article class="panel">
+          <div class="panel-head">
+            <h3>Latest Verified Blocks</h3>
+            <span id="blocks-updated" class="muted">Not connected</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Height</th>
+                  <th>Time</th>
+                  <th>Miner</th>
+                  <th>Txs</th>
+                  <th>Proofs</th>
+                </tr>
+              </thead>
+              <tbody id="blocks-body">
+                <tr><td colspan="5" class="empty-cell">Connect an explorer gateway URL above to load recent blocks.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <h3>Open Useful-Work Jobs</h3>
+            <span id="jobs-count" class="muted">0 open</span>
+          </div>
+          <div id="jobs-list" class="jobs-list">
+            <p class="empty-cell">No live job stream connected.</p>
+          </div>
+        </article>
+      </div>
+
+      <div class="tools-grid">
+        <form id="account-form" class="panel tool-card">
+          <h3>Hybrid Account Lookup</h3>
+          <p class="muted">Query confirmed balance and replay-protected nonce for any 64-hex hybrid address.</p>
+          <label for="account-address">Hybrid Address</label>
+          <input id="account-address" autocomplete="off" spellcheck="false" placeholder="64-character hex address" required>
+          <button type="submit" class="btn btn-primary">Check Balance</button>
+          <output id="account-output" class="tool-output" aria-live="polite"></output>
+        </form>
+
+        <form id="claim-form" class="panel tool-card">
+          <h3>Controlled Testnet Faucet</h3>
+          <p class="muted">Requests fixed test NXG from the rate-limited faucet (subject to cooldowns, daily caps, and reserve protection).</p>
+          <label for="claim-address">Recipient Hybrid Address</label>
+          <input id="claim-address" autocomplete="off" spellcheck="false" placeholder="64-character hex address" required>
+          <button type="submit" class="btn btn-primary">Request Test NXG</button>
+          <output id="claim-output" class="tool-output" aria-live="polite"></output>
+        </form>
+      </div>
+    </section>
+
+    <section id="architecture" class="section container" aria-labelledby="arch-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">DEFENSE IN DEPTH</p>
+          <h2 id="arch-title">Hardened Security Architecture</h2>
+        </div>
+      </div>
+
+      <div class="feature-grid">
+        <article class="feature-card">
+          <span class="tag">CRYPTOGRAPHY</span>
+          <h3>Mandatory Hybrid PQC</h3>
+          <p>Every v2 spend requires both a 64-byte Ed25519 signature and a 3,309-byte NIST FIPS 204 ML-DSA-65 signature over kind-tagged, chain-ID and genesis-bound payloads.</p>
+        </article>
+        <article class="feature-card">
+          <span class="tag">ZKVM VERIFIER</span>
+          <h3>Bounded Stwo Verification</h3>
+          <p>Untrusted proofs undergo fallible memory-layout checks, bounded trace-size enforcement, concurrency gating, and panic containment before touching canonical state.</p>
+        </article>
+        <article class="feature-card">
+          <span class="tag">CUSTODY</span>
+          <h3>Offline-First Encrypted Wallets</h3>
+          <p>Private seeds stay encrypted at rest with Argon2id (64 MiB) + XChaCha20-Poly1305 and mode <code>0600</code>. Owner treasury, faucet, and miner keys remain strictly separated.</p>
+        </article>
+        <article class="feature-card">
+          <span class="tag">NETWORKING</span>
+          <h3>Pre-Admission &amp; Rate Defenses</h3>
+          <p>Middleware rate limits run before JSON extraction, mempools enforce 32 MiB byte caps, peer catch-up streams bounded batches, and dynamic peers reject private/local IPs.</p>
+        </article>
+        <article class="feature-card">
+          <span class="tag">PERSISTENCE</span>
+          <h3>Crash-Safe Exclusive Storage</h3>
+          <p>Nodes hold an exclusive directory lock, truncate torn trailing records cleanly on replay, stage validation before disk commit, and sync directories atomically on reorgs.</p>
+        </article>
+        <article class="feature-card">
+          <span class="tag">FAUCET &amp; MINER</span>
+          <h3>Reconciled Payouts &amp; Bounded Workers</h3>
+          <p>The faucet confirms payouts by on-chain transaction ID before clearing records, while the miner isolates untrusted job proving in timeout- and memory-capped child workers.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="operators" class="section container" aria-labelledby="ops-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">DEVELOPERS &amp; VALIDATORS</p>
+          <h2 id="ops-title">Run Testnet v2</h2>
+        </div>
+      </div>
+
+      <div class="tabs-shell panel">
+        <div class="tablist" role="tablist" aria-label="Operator setup guides">
+          <button id="tab-node" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-node" tabindex="0" data-tab="node">Build &amp; Node</button>
+          <button id="tab-wallets" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-wallets" tabindex="-1" data-tab="wallets">Hybrid Wallets</button>
+          <button id="tab-miner" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-miner" tabindex="-1" data-tab="miner">Useful-Work Miner</button>
+          <button id="tab-economics" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-economics" tabindex="-1" data-tab="economics">Tokenomics &amp; Consensus</button>
+        </div>
+
+        <div id="panel-node" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-node" data-panel="node">
+          <p class="muted">Clone <code>nexus-gold-testnet-v0.1.0</code>, copy the node config into <code>~/nexus-gold/nexus-node-v2.json</code>, replace the fail-closed owner and faucet address placeholders (with your newly generated v2 wallet addresses), persist an admin token, and start the node.</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button" data-copy="cmd-node">Copy</button>
+            <pre id="cmd-node"><code>git clone --branch nexus-gold-testnet-v0.1.0 https://github.com/davisyoda1-prog/nexus-Gold-coin.git
+cd nexus-Gold-coin
+cargo build --locked --release -p nexus-node -p nexus-wallet -p nexus-faucet -p nexus-explorer -p nexus-miner
+mkdir -p ~/nexus-gold
+cp node/nexus-node.example.json ~/nexus-gold/nexus-node-v2.json
+# Replace REPLACE_WITH_NEW_PQC_OWNER_ADDRESS and REPLACE_WITH_NEW_PQC_FAUCET_ADDRESS in ~/nexus-gold/nexus-node-v2.json
+(umask 077 && openssl rand -hex 32 &gt; ~/nexus-gold/admin-token)
+export NEXUS_NODE_ADMIN_TOKEN="$(cat ~/nexus-gold/admin-token)"
+./target/release/nexus-node --config ~/nexus-gold/nexus-node-v2.json</code></pre>
+          </div>
+        </div>
+
+        <div id="panel-wallets" class="tab-panel" role="tabpanel" aria-labelledby="tab-wallets" data-panel="wallets" hidden>
+          <p class="muted">Create separate encrypted v2 wallets for treasury custody, faucet operation, and mining. Back up encrypted wallet JSON files offline—never share passwords or seeds.</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button" data-copy="cmd-wallets">Copy</button>
+            <pre id="cmd-wallets"><code>./target/release/nexus-wallet --wallet ~/.nexus-gold/owner-wallet-v2.json create
+./target/release/nexus-wallet --wallet ~/.nexus-gold/faucet-wallet-v2.json create
+./target/release/nexus-wallet --wallet ~/.nexus-gold/miner-wallet-v2.json create
+./target/release/nexus-wallet --wallet ~/.nexus-gold/miner-wallet-v2.json address</code></pre>
+          </div>
+        </div>
+
+        <div id="panel-miner" class="tab-panel" role="tabpanel" aria-labelledby="tab-miner" data-panel="miner" hidden>
+          <p class="muted">Every block requires one valid useful-work proof. Configure <code>~/nexus-gold/nexus-miner-v2.json</code> to point to your v2 miner wallet, publish an initial job from the funded faucet wallet, and start the miner using the same persisted admin token.</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button" data-copy="cmd-miner">Copy</button>
+            <pre id="cmd-miner"><code>cp miner/nexus-miner.example.json ~/nexus-gold/nexus-miner-v2.json
+# Set "wallet_path": "~/.nexus-gold/miner-wallet-v2.json" inside ~/nexus-gold/nexus-miner-v2.json
+./target/release/nexus-wallet --wallet ~/.nexus-gold/faucet-wallet-v2.json publish-job --program ./vm/test/fib_10.elf --bounty 10
+export NEXUS_NODE_ADMIN_TOKEN="$(cat ~/nexus-gold/admin-token)"
+./target/release/nexus-miner --config ~/nexus-gold/nexus-miner-v2.json</code></pre>
+          </div>
+        </div>
+
+        <div id="panel-economics" class="tab-panel" role="tabpanel" aria-labelledby="tab-economics" data-panel="economics" hidden>
+          <div class="econ-grid">
+            <div><span>Symbol / Precision</span><strong>NXG (8 decimals)</strong></div>
+            <div><span>Max Supply</span><strong>21,000,000 NXG</strong></div>
+            <div><span>Block Issuance</span><strong>50 NXG (95% miner / 5% treasury)</strong></div>
+            <div><span>Fees &amp; Bounties</span><strong>100% to winning miner</strong></div>
+            <div><span>Proof Rule (v2.1)</span><strong>1 valid proof + seal per block</strong></div>
+            <div><span>Fork &amp; Reorg Limit</span><strong>Max cumulative difficulty * active_steps · 64-block finality</strong></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="roadmap" class="section container" aria-labelledby="roadmap-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">TRANSPARENCY &amp; READINESS</p>
+          <h2 id="roadmap-title">Required Gates Before Any Value-Bearing Mainnet</h2>
+        </div>
+      </div>
+      <div class="gates-grid">
+        <article class="gate-card done"><span>READY IN v2.1 ALPHA</span><h3>Hybrid PQC, Cumulative Work &amp; Hardened Stack</h3><p>Dual Ed25519 + ML-DSA-65 authorization with RFC-001 key compression, cumulative proof-cost fork choice, bounded zkVM verifier, crash-safe storage, faucet ledger, explorer gateway, and isolated miner workers.</p></article>
+        <article class="gate-card pending"><span>IN PROGRESS</span><h3>Distributed Multi-Host Testnet</h3><p>Independent bootstrap nodes across separate hosts with TLS reverse proxies, Prometheus alerting, and long-running chaos testing.</p></article>
+        <article class="gate-card pending"><span>REQUIRED BEFORE MAINNET</span><h3>Independent Audits &amp; Legal Review</h3><p>External cryptographic/zkVM audit, fuzzing, economic review, bug bounty program, and legal/regulatory clearance.</p></article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Nexus Gold Public Testnet v2</strong>
+        <p class="muted">Experimental alpha network. Testnet NXG has no monetary value, and no promise of currency value is made. Independent chain—not affiliated with or endorsed by nexus.xyz.</p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/davisyoda1-prog/nexus-Gold-coin/blob/nexus-gold-testnet-v0.1.0/docs/consensus.md" target="_blank" rel="noopener noreferrer">Consensus Spec</a>
+        <a href="https://github.com/davisyoda1-prog/nexus-Gold-coin/blob/nexus-gold-testnet-v0.1.0/README.md" target="_blank" rel="noopener noreferrer">Documentation</a>
+        <a href="https://github.com/davisyoda1-prog/nexus-Gold-coin" target="_blank" rel="noopener noreferrer">Source Code</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

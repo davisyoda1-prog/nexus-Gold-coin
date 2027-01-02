@@ -30,6 +30,13 @@ impl MemorySegmentImage {
     ///
     /// Superfluous addresses (entries) are ignored (i.e., non-word-aligned addresses in the middle).
     pub fn try_from_contiguous_btree(image: &BTreeMap<u32, u32>) -> Result<Self, VMErrorKind> {
+        Self::try_from_contiguous_btree_bounded(image, usize::MAX)
+    }
+
+    pub fn try_from_contiguous_btree_bounded(
+        image: &BTreeMap<u32, u32>,
+        max_bytes: usize,
+    ) -> Result<Self, VMErrorKind> {
         if image.is_empty() {
             return Ok(MemorySegmentImage {
                 image: vec![],
@@ -44,12 +51,25 @@ impl MemorySegmentImage {
         }
 
         let start = *image.first_key_value().unwrap().0;
-        let end = (*image.last_key_value().unwrap().0).next_word_boundary();
+        let last = *image.last_key_value().unwrap().0;
+        let end_exclusive = u64::from(last) + WORD_SIZE as u64;
+        if end_exclusive > u64::from(u32::MAX) {
+            return Err(ElfError::AddressExceedsMemorySize.into());
+        }
+        let span_bytes = end_exclusive - u64::from(start);
+        if span_bytes > max_bytes as u64 {
+            return Err(ElfError::MemorySpanExceedsLimit {
+                max_bytes,
+                actual_bytes: span_bytes,
+            }
+            .into());
+        }
 
-        let num_words = (end - start) as usize / WORD_SIZE;
+        let num_words = span_bytes as usize / WORD_SIZE;
         let mut vec = Vec::with_capacity(num_words);
 
-        for address in (start..end).step_by(WORD_SIZE) {
+        for word_idx in 0..num_words {
+            let address = start + (word_idx * WORD_SIZE) as u32;
             vec.push(*image.get(&address).unwrap_or(&0));
         }
 

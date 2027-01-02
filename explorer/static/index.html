@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Nexus Gold proof-of-useful-work public testnet explorer">
+  <title>Nexus Gold Testnet</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <p class="eyebrow">PROOF OF USEFUL WORK</p>
+    <h1>Nexus Gold <span>Public Testnet</span></h1>
+    <p class="intro">Verify useful computation, network issuance, and hybrid post-quantum transaction security.</p>
+  </header>
+  <main>
+    <section aria-labelledby="network-title">
+      <div class="section-heading">
+        <h2 id="network-title">Network</h2>
+        <p id="updated">Connecting…</p>
+      </div>
+      <div class="cards">
+        <article><h3>Height</h3><strong id="height">—</strong></article>
+        <article><h3>Finalized</h3><strong id="finalized">—</strong></article>
+        <article><h3>Total supply</h3><strong id="supply">—</strong></article>
+        <article><h3>Peers</h3><strong id="peers">—</strong></article>
+      </div>
+    </section>
+
+    <section aria-labelledby="blocks-title">
+      <div class="section-heading"><h2 id="blocks-title">Latest blocks</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Height</th><th>Time</th><th>Miner</th><th>Transactions</th><th>Proofs</th></tr></thead>
+          <tbody id="blocks"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-labelledby="jobs-title">
+      <div class="section-heading"><h2 id="jobs-title">Open useful-work jobs</h2></div>
+      <div id="jobs" class="job-list"><p class="empty">Loading jobs…</p></div>
+    </section>
+
+    <section class="tools" aria-labelledby="tools-title">
+      <div class="section-heading"><h2 id="tools-title">Testnet tools</h2></div>
+      <div class="tool-grid">
+        <form id="account-form">
+          <h3>Account lookup</h3>
+          <label for="account-address">Hybrid address</label>
+          <input id="account-address" autocomplete="off" spellcheck="false" required>
+          <button type="submit">Check balance</button>
+          <output id="account-result"></output>
+        </form>
+        <form id="claim-form">
+          <h3>Testnet faucet</h3>
+          <label for="claim-address">Recipient address</label>
+          <input id="claim-address" autocomplete="off" spellcheck="false" required>
+          <button type="submit">Request test NXG</button>
+          <output id="claim-result"></output>
+        </form>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <p>Alpha testnet only. Test NXG has no promised monetary value.</p>
+    <p>Transactions require both Ed25519 and ML-DSA-65 signatures.</p>
+  </footer>
+</body>
+</html>

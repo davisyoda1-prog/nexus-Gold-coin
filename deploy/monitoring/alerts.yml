@@ -1,0 +1,56 @@
+groups:
+  - name: nexus-gold-node-alerts
+    rules:
+      - alert: NexusNodeDown
+        expr: up{job="nexus-gold-nodes"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nexus Gold node {{ $labels.instance }} is unreachable"
+          description: "Prometheus has failed to scrape /metrics from {{ $labels.instance }} for 1 minute."
+
+      - alert: NexusFinalityPartitionDetected
+        expr: increase(nexus_fork_rejected_finality_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Local finality partition detected on {{ $labels.instance }}"
+          description: "Node {{ $labels.instance }} rejected a peer branch because its common ancestor exceeded max_reorg_depth. Inspect GET /v1/status on that node."
+
+      - alert: NexusAuthFailuresSpike
+        expr: rate(nexus_gold_authentication_failures_total[5m]) > 0.2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated admin authentication failures on {{ $labels.instance }}"
+          description: "Rate of failed /v1/mine or /v1/peers auth attempts exceeded 0.2/sec over 5 minutes."
+
+      - alert: NexusRateLimitSurge
+        expr: rate(nexus_gold_rate_limited_requests_total[5m]) > 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sustained RPC rate limiting on {{ $labels.instance }}"
+          description: "Client rate-limit rejections exceeded 1/sec on {{ $labels.instance }}."
+
+      - alert: NexusRejectedWorkSpike
+        expr: increase(nexus_gold_rejected_work_total[5m]) >= 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated invalid useful-work submissions on {{ $labels.instance }}"
+          description: "At least 5 invalid useful-work proofs were rejected on {{ $labels.instance }} in the past 5 minutes."
+
+      - alert: NexusRejectedTransactionsSpike
+        expr: increase(nexus_gold_rejected_transactions_total[5m]) >= 20
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated invalid transactions on {{ $labels.instance }}"
+          description: "At least 20 invalid transactions were rejected at admission on {{ $labels.instance }} in 5 minutes."

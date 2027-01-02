@@ -1,0 +1,20 @@
+[package]
+name = "nexus-chain"
+authors = ["Gary Davis"]
+license = "Apache-2.0"
+version = { workspace = true }
+edition = { workspace = true }
+homepage = "https://davisyoda1-prog.github.io/nexus-Gold-coin/"
+repository = "https://github.com/davisyoda1-prog/nexus-Gold-coin"
+publish = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+ed25519-dalek.workspace = true
+ml-dsa.workspace = true
+nexus-core = { path = "../core" }
+postcard.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

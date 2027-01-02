@@ -35,13 +35,15 @@ pub const fn keccak_extensions() -> &'static [ExtensionComponent] {
 #[cfg(test)]
 mod tests {
     use crate::{
-        chips::{custom::KeccakChip, LoadStoreChip},
+        chips::{custom::KeccakChip, LoadStoreChip, RangeCheckChip},
+        column::Column,
         components::AllLookupElements,
         extensions::{ComponentTrace, ExtensionsConfig},
         machine::{BaseComponent, Machine},
         trace::{
-            program_trace::{ProgramTraceRef, ProgramTracesBuilder},
+            program_trace::{ProgramTraceRef, ProgramTraces, ProgramTracesBuilder},
             sidenote::SideNote,
+            FinalizedTraces, PreprocessedTraces, ProgramStep, TracesBuilder,
         },
         traits::MachineChip,
     };
@@ -54,7 +56,9 @@ mod tests {
     use rand_chacha::ChaCha12Rng;
     use stwo::{
         core::{
-            channel::Blake2sChannel, pcs::PcsConfig, poly::circle::CanonicCoset,
+            channel::{Blake2sChannel, Channel},
+            pcs::PcsConfig,
+            poly::circle::CanonicCoset,
             vcs::blake2_merkle::Blake2sMerkleChannel,
         },
         prover::{
@@ -64,7 +68,8 @@ mod tests {
         },
     };
     use stwo_constraint_framework::{
-        TraceLocationAllocator, ORIGINAL_TRACE_IDX, PREPROCESSED_TRACE_IDX,
+        EvalAtRow, LogupTraceGenerator, TraceLocationAllocator, ORIGINAL_TRACE_IDX,
+        PREPROCESSED_TRACE_IDX,
     };
 
     use super::keccak_extensions;
@@ -106,6 +111,7 @@ mod tests {
         // addr carries
         side_note.keccak.addresses = vec![0xFFFF - 1; input_len];
         side_note.keccak.timestamps = vec![vec![0xFFFF - 1; 200]; input_len];
+        side_note.keccak.clks = vec![0xFFFF + 1; input_len];
 
         // setup protocol
         const MAX_LOG_SIZE: u32 = 12;
@@ -145,7 +151,7 @@ mod tests {
         tree_builder.commit(prover_channel);
 
         let mut lookup_elements = AllLookupElements::default();
-        <(LoadStoreChip, KeccakChip)>::draw_lookup_elements(
+        <(LoadStoreChip, KeccakChip, RangeCheckChip)>::draw_lookup_elements(
             &mut lookup_elements,
             prover_channel,
             &ExtensionsConfig::from(keccak_extensions()),
@@ -185,6 +191,91 @@ mod tests {
             commitment_scheme,
         )
         .expect("prove failed");
+    }
+
+    struct ForgedKeccakSelector;
+
+    impl MachineChip for ForgedKeccakSelector {
+        fn fill_main_trace(
+            traces: &mut TracesBuilder,
+            row_idx: usize,
+            vm_step: &Option<ProgramStep>,
+            side_note: &mut SideNote,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::fill_main_trace(traces, row_idx, vm_step, side_note, config);
+            if row_idx == 0 && vm_step.is_some() {
+                traces.fill_columns(row_idx, false, Column::IsAdd);
+                traces.fill_columns(row_idx, true, Column::IsCustomKeccak);
+            }
+        }
+
+        fn add_constraints<E: EvalAtRow>(
+            eval: &mut E,
+            trace_eval: &crate::trace::eval::TraceEval<E>,
+            lookup_elements: &AllLookupElements,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::add_constraints(eval, trace_eval, lookup_elements, config);
+        }
+
+        fn fill_interaction_trace(
+            logup_trace_gen: &mut LogupTraceGenerator,
+            original_traces: &FinalizedTraces,
+            preprocessed_trace: &PreprocessedTraces,
+            program_traces: &ProgramTraces,
+            lookup_elements: &AllLookupElements,
+        ) {
+            BaseComponent::fill_interaction_trace(
+                logup_trace_gen,
+                original_traces,
+                preprocessed_trace,
+                program_traces,
+                lookup_elements,
+            );
+        }
+
+        fn draw_lookup_elements(
+            lookup_elements: &mut AllLookupElements,
+            channel: &mut impl Channel,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::draw_lookup_elements(lookup_elements, channel, config);
+        }
+    }
+
+    #[test]
+    fn reject_custom_keccak_selector_on_builtin_opcode() {
+        let instructions = vec![Instruction::new_ir(
+            Opcode::from(BuiltinOpcode::ADD),
+            1,
+            0,
+            0,
+        )];
+        let basic_block = vec![BasicBlock::new(instructions)];
+        let (view, trace) = k_trace_direct(&basic_block, 1).expect("error generating trace");
+        let result = Machine::<ForgedKeccakSelector>::prove_with_extensions(
+            keccak_extensions(),
+            &trace,
+            &view,
+        );
+        if let Ok(proof) = result {
+            assert!(Machine::<ForgedKeccakSelector>::verify_with_extensions(
+                keccak_extensions(),
+                proof,
+                view.get_program_memory(),
+                &[],
+                &[
+                    view.get_public_input(),
+                    view.get_ro_initial_memory(),
+                    view.get_rw_initial_memory(),
+                ]
+                .concat(),
+                view.get_exit_code(),
+                view.get_public_output(),
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -233,5 +324,101 @@ mod tests {
             view.get_public_output(),
         )
         .unwrap();
+    }
+
+    struct ForgedKeccakClk;
+
+    impl MachineChip for ForgedKeccakClk {
+        fn fill_main_trace(
+            traces: &mut TracesBuilder,
+            row_idx: usize,
+            vm_step: &Option<ProgramStep>,
+            side_note: &mut SideNote,
+            config: &ExtensionsConfig,
+        ) {
+            let before = side_note.keccak.clks.len();
+            BaseComponent::fill_main_trace(traces, row_idx, vm_step, side_note, config);
+            if side_note.keccak.clks.len() > before {
+                // Forge a mismatched Keccak write clock (`clk + 1`) while CPU emitted `clk`.
+                if let Some(last_clk) = side_note.keccak.clks.last_mut() {
+                    *last_clk += 1;
+                }
+            }
+        }
+
+        fn add_constraints<E: EvalAtRow>(
+            eval: &mut E,
+            trace_eval: &crate::trace::eval::TraceEval<E>,
+            lookup_elements: &AllLookupElements,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::add_constraints(eval, trace_eval, lookup_elements, config);
+        }
+
+        fn fill_interaction_trace(
+            logup_trace_gen: &mut LogupTraceGenerator,
+            original_traces: &FinalizedTraces,
+            preprocessed_trace: &PreprocessedTraces,
+            program_traces: &ProgramTraces,
+            lookup_elements: &AllLookupElements,
+        ) {
+            BaseComponent::fill_interaction_trace(
+                logup_trace_gen,
+                original_traces,
+                preprocessed_trace,
+                program_traces,
+                lookup_elements,
+            );
+        }
+
+        fn draw_lookup_elements(
+            lookup_elements: &mut AllLookupElements,
+            channel: &mut impl Channel,
+            config: &ExtensionsConfig,
+        ) {
+            BaseComponent::draw_lookup_elements(lookup_elements, channel, config);
+        }
+    }
+
+    #[test]
+    fn reject_out_of_order_keccak_clock_timestamp() {
+        let mut instructions = vec![
+            Instruction::new_ir(Opcode::from(BuiltinOpcode::ADDI), 1, 0, 1),
+            Instruction::new_ir(Opcode::from(BuiltinOpcode::SLLI), 1, 1, 19),
+            Instruction::new_ir(Opcode::from(BuiltinOpcode::ADD), 2, 1, 2),
+        ];
+        let keccakf_inst = Instruction::new_ir(
+            Opcode::new(0b1011010, Some(0b000), None, "keccakf"),
+            2,
+            0,
+            0,
+        );
+        instructions.push(keccakf_inst);
+
+        let basic_block = vec![BasicBlock::new(instructions)];
+        let (view, program_trace) =
+            k_trace_direct(&basic_block, 1).expect("error generating trace");
+        let result = Machine::<ForgedKeccakClk>::prove_with_extensions(
+            keccak_extensions(),
+            &program_trace,
+            &view,
+        );
+        if let Ok(proof) = result {
+            assert!(Machine::<ForgedKeccakClk>::verify_with_extensions(
+                keccak_extensions(),
+                proof,
+                view.get_program_memory(),
+                &[],
+                &[
+                    view.get_public_input(),
+                    view.get_ro_initial_memory(),
+                    view.get_rw_initial_memory(),
+                ]
+                .concat(),
+                view.get_exit_code(),
+                view.get_public_output(),
+            )
+            .is_err());
+        }
     }
 }

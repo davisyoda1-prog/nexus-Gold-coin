@@ -95,7 +95,7 @@ impl Compile for Compiler<CargoPackager> {
 
         if self.unique {
             let uuid = Uuid::new_v4();
-            dest = format!("{}-{}", dest, uuid);
+            dest = format!("{dest}-{uuid}");
         }
 
         let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_err| "cargo".into());
@@ -130,9 +130,9 @@ impl Compile for Compiler<CargoPackager> {
 
         // Compute output artifact path differently for native vs cross builds
         let elf_path = if self.native {
-            PathBuf::from_str(&format!("{}/{}/{}", dest, profile, prog)).unwrap()
+            PathBuf::from_str(&format!("{dest}/{profile}/{prog}")).unwrap()
         } else {
-            PathBuf::from_str(&format!("{}/{}/{}/{}", dest, target, profile, prog)).unwrap()
+            PathBuf::from_str(&format!("{dest}/{target}/{profile}/{prog}")).unwrap()
         };
 
         Ok(elf_path)

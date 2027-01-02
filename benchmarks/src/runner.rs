@@ -45,7 +45,7 @@ where
         // Pipe in input as stdin.
         let input: T = postcard::from_bytes_cobs(&mut public_input_bytes.to_owned())
             .expect("Failed to deserialize input");
-        let input_str = format!("{}\n", input);
+        let input_str = format!("{input}\n");
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             stdin
@@ -83,7 +83,7 @@ pub fn run_benchmark<T>(
     let tmp_project_path = tmp_dir.path().join("integration");
 
     // Compile test to RISC-V ELF.
-    write_guest_source_code(&tmp_project_path, &format!("{}.rs", test));
+    write_guest_source_code(&tmp_project_path, &format!("{test}.rs"));
     let elf_contents = compile_guest_project(
         &tmp_project_path,
         &runtime_path.join("linker-scripts/default.x"),

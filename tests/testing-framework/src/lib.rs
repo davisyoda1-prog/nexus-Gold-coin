@@ -37,16 +37,16 @@ mod test {
         emulator_type: EmulatorType,
     ) {
         // Serialize inputs
-        let mut public_input_bytes = if let Some(mut input) = io_args.public_input.clone() {
-            to_allocvec_cobs(&mut input).expect("Failed to serialize public input")
+        let mut public_input_bytes = if let Some(input) = io_args.public_input.clone() {
+            to_allocvec_cobs(&input).expect("Failed to serialize public input")
         } else {
             Vec::new()
         };
         let padded_len = public_input_bytes.len().word_align();
         public_input_bytes.resize(padded_len, 0x00);
 
-        let mut private_input_bytes = if let Some(mut input) = io_args.private_input.clone() {
-            to_allocvec_cobs(&mut input).expect("Failed to serialize private input")
+        let mut private_input_bytes = if let Some(input) = io_args.private_input.clone() {
+            to_allocvec_cobs(&input).expect("Failed to serialize private input")
         } else {
             Vec::new()
         };
@@ -54,9 +54,8 @@ mod test {
         private_input_bytes.resize(padded_len, 0x00);
 
         // Serialize expected output
-        let mut expected_output_bytes = if let Some(mut expected) = io_args.expected_output.clone()
-        {
-            to_allocvec_cobs(&mut expected).expect("Failed to serialize expected output")
+        let mut expected_output_bytes = if let Some(expected) = io_args.expected_output.clone() {
+            to_allocvec_cobs(&expected).expect("Failed to serialize expected output")
         } else {
             Vec::new()
         };
@@ -79,9 +78,7 @@ mod test {
             assert_eq!(
                 output.as_ref(),
                 Some(expected),
-                "Output mismatch: expected {:?}, got {:?}",
-                expected,
-                output
+                "Output mismatch: expected {expected:?}, got {output:?}"
             );
             assert_eq!(
                 Err(nexus_vm::error::VMErrorKind::VMExited(exit_code)),
@@ -97,7 +94,7 @@ mod test {
         name: &str,
         io_args: Vec<IOArgs<T, U, V>>,
     ) {
-        let elfs = compile_multi(name, &compile_flags, &HOME_PATH);
+        let elfs = compile_multi(name, &compile_flags, HOME_PATH);
 
         for emulator in &emulators {
             for io_arg in &io_args {
@@ -125,14 +122,14 @@ mod test {
     #[serial]
     fn test_prove_io() {
         let elfs = compile_multi(
-            &format!("examples/src/bin/io/input_output"),
+            "examples/src/bin/io/input_output",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
 
-        let mut public_input_bytes = to_allocvec_cobs(&mut 512u32).unwrap();
-        let mut private_input_bytes = to_allocvec_cobs(&mut 2u32).unwrap();
-        let mut expected_output_bytes = to_allocvec_cobs(&mut 1024u32).unwrap();
+        let mut public_input_bytes = to_allocvec_cobs(&512u32).unwrap();
+        let mut private_input_bytes = to_allocvec_cobs(&2u32).unwrap();
+        let mut expected_output_bytes = to_allocvec_cobs(&1024u32).unwrap();
 
         let padded_len = public_input_bytes.len().word_align();
         public_input_bytes.resize(padded_len, 0);
@@ -182,7 +179,7 @@ mod test {
     #[test]
     #[serial]
     fn test_prove_fact() {
-        let elfs = compile_multi("examples/src/bin/fact", &["-C opt-level=3"], &HOME_PATH);
+        let elfs = compile_multi("examples/src/bin/fact", &["-C opt-level=3"], HOME_PATH);
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
         let proof = prove(&execution_trace, &view).unwrap();
@@ -207,7 +204,7 @@ mod test {
     #[test]
     #[serial]
     fn test_prove_fib() {
-        let elfs = compile_multi("examples/src/bin/fib", &["-C opt-level=3"], &HOME_PATH);
+        let elfs = compile_multi("examples/src/bin/fib", &["-C opt-level=3"], HOME_PATH);
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[1, 2, 3], &[], &[], K).expect("error generating trace");
         let proof = prove(&execution_trace, &view).unwrap();
@@ -233,7 +230,7 @@ mod test {
     #[serial]
     #[ignore]
     fn test_prove_fib1000() {
-        let elfs = compile_multi("examples/src/bin/fib1000", &["-C opt-level=3"], &HOME_PATH);
+        let elfs = compile_multi("examples/src/bin/fib1000", &["-C opt-level=3"], HOME_PATH);
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
         let proof = prove(&execution_trace, &view).unwrap();
@@ -258,7 +255,7 @@ mod test {
     #[test]
     #[serial]
     fn test_prove_main() {
-        let elfs = compile_multi("examples/src/main", &["-C opt-level=3"], &HOME_PATH);
+        let elfs = compile_multi("examples/src/main", &["-C opt-level=3"], HOME_PATH);
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
         let proof = prove(&execution_trace, &view).unwrap();
@@ -286,7 +283,7 @@ mod test {
         let elfs = compile_multi(
             "examples/src/bin/palindromes",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
@@ -315,7 +312,7 @@ mod test {
         let elfs = compile_multi(
             "examples/src/bin/galeshapley",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
@@ -344,7 +341,7 @@ mod test {
         let elfs = compile_multi(
             "examples/src/bin/lambda_calculus",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
@@ -370,7 +367,7 @@ mod test {
     #[test]
     #[serial]
     fn test_prove_multiply() {
-        let elfs = compile_multi("examples/src/bin/multiply", &["-C opt-level=3"], &HOME_PATH);
+        let elfs = compile_multi("examples/src/bin/multiply", &["-C opt-level=3"], HOME_PATH);
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
         let proof = prove(&execution_trace, &view).unwrap();
@@ -398,7 +395,7 @@ mod test {
         let elfs = compile_multi(
             "examples/src/bin/simple_hash",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
@@ -424,7 +421,7 @@ mod test {
     #[test]
     #[serial]
     fn test_prove_keccak() {
-        let elfs = compile_multi("examples/src/bin/keccak", &["-C opt-level=3"], &HOME_PATH);
+        let elfs = compile_multi("examples/src/bin/keccak", &["-C opt-level=3"], HOME_PATH);
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
         let proof = prove(&execution_trace, &view).unwrap();
@@ -437,7 +434,7 @@ mod test {
         let elfs = compile_multi(
             "examples/src/bin/precompiles/keccak_precompile",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
@@ -494,13 +491,12 @@ mod test {
         let elfs = compile_multi(
             "examples/src/bin/io/long_io",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
 
-        let mut public_input_bytes = to_allocvec_cobs(&mut (true, 1u8, 2u16, 3u32, 4u64)).unwrap();
-        let mut private_input_bytes = to_allocvec_cobs(&mut (true, 1u8, 2u16, 3u32, 4u64)).unwrap();
-        let mut expected_output_bytes =
-            to_allocvec_cobs(&mut (true, 2u8, 4u16, 6u32, 8u64)).unwrap();
+        let mut public_input_bytes = to_allocvec_cobs(&(true, 1u8, 2u16, 3u32, 4u64)).unwrap();
+        let mut private_input_bytes = to_allocvec_cobs(&(true, 1u8, 2u16, 3u32, 4u64)).unwrap();
+        let mut expected_output_bytes = to_allocvec_cobs(&(true, 2u8, 4u16, 6u32, 8u64)).unwrap();
 
         public_input_bytes.resize(public_input_bytes.len().word_align(), 0);
         private_input_bytes.resize(private_input_bytes.len().word_align(), 0);
@@ -547,7 +543,7 @@ mod test {
     // Test that even if a program panics during the execution, the proof still verifies.
     // In this way, it is possible to prove that a program panics.
     fn test_prove_fail() {
-        let elfs = compile_multi("examples/src/bin/fail", &["-C opt-level=3"], &HOME_PATH);
+        let elfs = compile_multi("examples/src/bin/fail", &["-C opt-level=3"], HOME_PATH);
         let (view, execution_trace) =
             k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
         let proof = prove(&execution_trace, &view).unwrap();
@@ -572,8 +568,8 @@ mod test {
 
         // Test simple examples.
         for example in EXAMPLES {
-            let example_path = format!("examples/src/bin/{}", example);
-            let elfs = compile_multi(&example_path, &compile_flags, &HOME_PATH);
+            let example_path = format!("examples/src/bin/{example}");
+            let elfs = compile_multi(&example_path, &compile_flags, HOME_PATH);
 
             for emulator in &emulators {
                 emulate_wrapper(
@@ -586,7 +582,7 @@ mod test {
 
         // Test main example.
         let main_path = "examples/src/main";
-        let main_elfs = compile_multi(main_path, &compile_flags, &HOME_PATH);
+        let main_elfs = compile_multi(main_path, &compile_flags, HOME_PATH);
 
         for emulator in &emulators {
             emulate_wrapper(
@@ -598,7 +594,7 @@ mod test {
 
         // Test fail example.
         let fail_path = "examples/src/bin/fail";
-        let fail_elfs = compile_multi(fail_path, &compile_flags, &HOME_PATH);
+        let fail_elfs = compile_multi(fail_path, &compile_flags, HOME_PATH);
 
         for emulator in &emulators {
             emulate_wrapper(
@@ -619,7 +615,7 @@ mod test {
         ];
         let compile_flags = vec!["-C opt-level=3"];
         let io_u32_elfs =
-            compile_multi("tests/integration-tests/io_u32", &compile_flags, &HOME_PATH);
+            compile_multi("tests/integration-tests/io_u32", &compile_flags, HOME_PATH);
 
         for emulator in emulators {
             emulate_wrapper(
@@ -640,7 +636,7 @@ mod test {
         ];
         let compile_flags = vec!["-C opt-level=3"];
         let io_u64_elfs =
-            compile_multi("tests/integration-tests/io_u64", &compile_flags, &HOME_PATH);
+            compile_multi("tests/integration-tests/io_u64", &compile_flags, HOME_PATH);
 
         for emulator in emulators {
             emulate_wrapper(
@@ -660,11 +656,8 @@ mod test {
             EmulatorType::TwoPass,
         ];
         let compile_flags = vec!["-C opt-level=3"];
-        let io_u128_elfs = compile_multi(
-            "tests/integration-tests/io_u128",
-            &compile_flags,
-            &HOME_PATH,
-        );
+        let io_u128_elfs =
+            compile_multi("tests/integration-tests/io_u128", &compile_flags, HOME_PATH);
 
         for emulator in emulators {
             emulate_wrapper(
@@ -682,8 +675,8 @@ mod test {
     #[test]
     #[serial]
     fn test_fib() {
-        let inputs = vec![1u32, 10u32, 20u32];
-        let outputs = vec![1u32, 34u32, 4181u32];
+        let inputs = [1u32, 10u32, 20u32];
+        let outputs = [1u32, 34u32, 4181u32];
         let emulators = vec![
             EmulatorType::Harvard,
             EmulatorType::default_linear(),
@@ -692,7 +685,7 @@ mod test {
         let elfs = compile_multi(
             "tests/integration-tests/fib",
             &["-C opt-level=3"],
-            &HOME_PATH,
+            HOME_PATH,
         );
 
         for (input, output) in inputs.iter().zip(outputs.iter()) {
@@ -720,16 +713,16 @@ mod test {
     #[ignore]
     fn test_serialize_proofs() {
         for example in EXAMPLES {
-            println!("Testing example: {}", example);
+            println!("Testing example: {example}");
             let elfs = compile_multi(
-                &format!("examples/src/bin/{}", example),
+                &format!("examples/src/bin/{example}"),
                 &["-C opt-level=3"],
-                &HOME_PATH,
+                HOME_PATH,
             );
             let (view, execution_trace) =
                 k_trace(elfs[0].clone(), &[], &[], &[], K).expect("error generating trace");
             let proof = prove(&execution_trace, &view).unwrap();
-            let proof_path = format!("{}.proof", example);
+            let proof_path = format!("{example}.proof");
             let proof_bytes = postcard::to_allocvec(&proof).expect("Failed to serialize proof");
             std::fs::write(&proof_path, &proof_bytes).expect("Failed to write proof to file");
             let deserialized_proof_bytes =

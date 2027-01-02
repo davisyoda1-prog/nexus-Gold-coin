@@ -17,6 +17,7 @@ pub struct KeccakSideNote {
     pub(crate) inputs: Vec<[u64; 25]>,
     pub(crate) timestamps: Vec<Vec<u32>>,
     pub(crate) addresses: Vec<u32>,
+    pub(crate) clks: Vec<u32>,
     pub(crate) xor_accum: Option<BitwiseAccumulator>,
     pub(crate) bit_not_and_accum: Option<BitwiseAccumulator>,
     pub(crate) bit_rotate_accum: BitRotateAccumulator,

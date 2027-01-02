@@ -33,7 +33,7 @@ impl fmt::Display for FmtDuration {
             write!(f, "{}min{}s", secs / 60, secs % 60)
         } else {
             let secs = self.as_secs_f32();
-            write!(f, "{:.1}s", secs)
+            write!(f, "{secs:.1}s")
         }
     }
 }

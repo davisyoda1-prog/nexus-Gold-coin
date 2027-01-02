@@ -32,24 +32,21 @@ fn main() {
     println!("-------------------");
     match view.logs() {
         Ok(logs) => println!("{}", logs.join("")),
-        Err(e) => eprintln!("Error: Failed to retrieve debug logs - {}", e),
+        Err(e) => eprintln!("Error: Failed to retrieve debug logs - {e}"),
     }
     println!("-------------------");
 
     match view.exit_code() {
         Ok(code) => {
             if code == nexus_sdk::KnownExitCodes::ExitSuccess as u32 {
-                println!(
-                    "\n4. Execution completed successfully (Exit code: {})",
-                    code
-                );
+                println!("\n4. Execution completed successfully (Exit code: {code})");
             } else {
-                eprintln!("\n4. Execution failed (Exit code: {})", code);
+                eprintln!("\n4. Execution failed (Exit code: {code})");
                 return;
             }
         }
         Err(e) => {
-            eprintln!("\nError: Failed to retrieve exit code - {}", e);
+            eprintln!("\nError: Failed to retrieve exit code - {e}");
             return;
         }
     }

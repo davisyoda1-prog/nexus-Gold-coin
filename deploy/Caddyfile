@@ -1,0 +1,21 @@
+{$NEXUS_PUBLIC_HOST} {
+	tls {
+		protocols tls1.3
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+	}
+
+	@private path /metrics /metrics/* /v1/mine /v1/mine/* /v1/peers /v1/peers/*
+	handle @private {
+		respond 403
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+}

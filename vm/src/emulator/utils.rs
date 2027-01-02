@@ -94,8 +94,16 @@ pub fn slice_into_io_entries<T: IOEntry>(base: u32, values: &[u8]) -> Vec<T> {
 }
 
 pub fn elf_into_program_info(elf: &ElfFile, layout: &LinearMemoryLayout) -> ProgramInfo {
+    let entry_offset = elf
+        .entry
+        .checked_sub(elf.base)
+        .expect("ELF entry precedes base address");
+    let initial_pc = layout
+        .program_start()
+        .checked_add(entry_offset)
+        .expect("relocated ELF entry overflows");
     ProgramInfo {
-        initial_pc: layout.program_start(),
+        initial_pc,
         program: elf
             .instructions
             .iter()

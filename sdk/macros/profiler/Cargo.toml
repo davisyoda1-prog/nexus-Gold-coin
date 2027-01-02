@@ -11,4 +11,4 @@ publish.workspace = true
 
 [dependencies]
 [target.'cfg(unix)'.dependencies]
-pprof = { version = "0.13", features = ["prost-codec", "frame-pointer"] }
+pprof = { version = "0.14", features = ["prost-codec", "frame-pointer"] }

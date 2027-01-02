@@ -14,7 +14,10 @@ use stwo_constraint_framework::{EvalAtRow, FrameworkEval};
 use super::LANE_SIZE;
 use crate::{
     components::{
-        lookups::{KeccakStateLookupElements, LoadStoreLookupElements},
+        lookups::{
+            KeccakExecutionLookupElements, KeccakStateLookupElements, LoadStoreLookupElements,
+            Range256LookupElements,
+        },
         AllLookupElements,
     },
     extensions::{BuiltInExtension, ComponentTrace, FrameworkEvalExt},
@@ -33,6 +36,8 @@ pub(crate) struct PermutationMemoryCheckEval {
     log_size: u32,
     state_lookup_elements: KeccakStateLookupElements,
     memory_lookup_elements: LoadStoreLookupElements,
+    execution_lookup_elements: KeccakExecutionLookupElements,
+    range256_lookup_elements: Range256LookupElements,
 }
 
 impl PermutationMemoryCheckEval {
@@ -53,6 +58,8 @@ impl FrameworkEval for PermutationMemoryCheckEval {
             eval,
             state_lookup_elements: &self.state_lookup_elements,
             memory_lookup_elements: &self.memory_lookup_elements,
+            execution_lookup_elements: &self.execution_lookup_elements,
+            range256_lookup_elements: &self.range256_lookup_elements,
         }
         .eval()
     }
@@ -62,10 +69,14 @@ impl FrameworkEvalExt for PermutationMemoryCheckEval {
     fn new(log_size: u32, lookup_elements: &AllLookupElements) -> Self {
         let state_lookup_elements: &KeccakStateLookupElements = lookup_elements.as_ref();
         let memory_lookup_elements: &LoadStoreLookupElements = lookup_elements.as_ref();
+        let execution_lookup_elements: &KeccakExecutionLookupElements = lookup_elements.as_ref();
+        let range256_lookup_elements: &Range256LookupElements = lookup_elements.as_ref();
         Self {
             log_size,
             state_lookup_elements: state_lookup_elements.clone(),
             memory_lookup_elements: memory_lookup_elements.clone(),
+            execution_lookup_elements: execution_lookup_elements.clone(),
+            range256_lookup_elements: range256_lookup_elements.clone(),
         }
     }
 
@@ -74,6 +85,8 @@ impl FrameworkEvalExt for PermutationMemoryCheckEval {
             log_size,
             state_lookup_elements: KeccakStateLookupElements::dummy(),
             memory_lookup_elements: LoadStoreLookupElements::dummy(),
+            execution_lookup_elements: KeccakExecutionLookupElements::dummy(),
+            range256_lookup_elements: Range256LookupElements::dummy(),
         }
     }
 }
@@ -111,10 +124,17 @@ impl BuiltInExtension for PermutationMemoryCheck {
     ) {
         let state_lookup_elements: &KeccakStateLookupElements = lookup_elements.as_ref();
         let memory_lookups: &LoadStoreLookupElements = lookup_elements.as_ref();
+        let execution_lookups: &KeccakExecutionLookupElements = lookup_elements.as_ref();
+        let range256_lookups: &Range256LookupElements = lookup_elements.as_ref();
         trace::MemoryCheckLogUpGenerator {
             component_trace: &component_trace,
         }
-        .interaction_trace(state_lookup_elements, memory_lookups)
+        .interaction_trace(
+            state_lookup_elements,
+            memory_lookups,
+            execution_lookups,
+            range256_lookups,
+        )
     }
 
     fn compute_log_size(&self, side_note: &SideNote) -> u32 {

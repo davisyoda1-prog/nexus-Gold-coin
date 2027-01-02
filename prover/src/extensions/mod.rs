@@ -183,6 +183,18 @@ impl ExtensionComponent {
     pub const fn keccak_extensions() -> &'static [Self] {
         keccak::keccak_extensions()
     }
+
+    pub(super) const fn is_multiplicity(&self) -> bool {
+        matches!(
+            self,
+            Self::Multiplicity8(_)
+                | Self::Multiplicity16(_)
+                | Self::Multiplicity32(_)
+                | Self::Multiplicity128(_)
+                | Self::Multiplicity256(_)
+                | Self::BitOpMultiplicity(_)
+        )
+    }
 }
 
 // A macro mimicking enum_dispatch, but with less flexibility and therefore without shared state managing.

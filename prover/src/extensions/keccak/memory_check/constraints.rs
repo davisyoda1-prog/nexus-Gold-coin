@@ -1,15 +1,22 @@
 use nexus_common::constants::WORD_SIZE_HALVED;
+use nexus_vm::WORD_SIZE;
 use num_traits::One;
+use stwo::core::fields::{m31::BaseField, qm31::SecureField};
 use stwo_constraint_framework::{
     preprocessed_columns::PreProcessedColumnId, EvalAtRow, RelationEntry, ORIGINAL_TRACE_IDX,
 };
 
-use crate::components::lookups::{KeccakStateLookupElements, LoadStoreLookupElements};
+use crate::components::lookups::{
+    KeccakExecutionLookupElements, KeccakStateLookupElements, LoadStoreLookupElements,
+    Range256LookupElements,
+};
 
 pub struct PermutationMemoryCheckEval<'a, E> {
     pub(crate) eval: E,
     pub(crate) state_lookup_elements: &'a KeccakStateLookupElements,
     pub(crate) memory_lookup_elements: &'a LoadStoreLookupElements,
+    pub(crate) execution_lookup_elements: &'a KeccakExecutionLookupElements,
+    pub(crate) range256_lookup_elements: &'a Range256LookupElements,
 }
 
 impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
@@ -20,7 +27,8 @@ impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
         let output_state = self.next_state();
         let addrs = self.next_state_addresses();
         let prev_ts = self.next_state_timestamps();
-        let next_ts = self.next_state_timestamps();
+        let clk = self.next_state_with_size(WORD_SIZE_HALVED);
+        let ts_diff = self.next_state_with_size(Self::STATE_SIZE * WORD_SIZE);
         let addr_carries = self.next_state();
         let ts_carries = self.next_state();
 
@@ -34,13 +42,6 @@ impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
             // constraint padding column to be either 0 or 1, and enforce that it only goes from 1 to 0 on last row.
             self.eval
                 .add_constraint(is_padding.clone() * (E::F::one() - is_padding.clone()));
-            // TODO: enforcing this constraint requires bit reversing the trace
-            //
-            // self.eval.add_constraint(
-            //     (E::F::one() - next_is_first.clone())
-            //         * is_padding.clone()
-            //         * (E::F::one() - next_is_padding.clone()),
-            // );
             is_padding
         };
 
@@ -69,7 +70,7 @@ impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
             let add_access = [
                 &addrs[j..j + WORD_SIZE_HALVED],
                 std::slice::from_ref(next_val),
-                &next_ts[j..j + WORD_SIZE_HALVED],
+                &clk[..],
             ]
             .concat();
 
@@ -84,6 +85,26 @@ impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
                 &add_access,
             ));
         }
+
+        for byte in &ts_diff {
+            self.eval.add_to_relation(RelationEntry::new(
+                self.range256_lookup_elements,
+                SecureField::one().into(),
+                std::slice::from_ref(byte),
+            ));
+        }
+
+        let exec_tuple = [
+            addrs[0].clone(),
+            addrs[1].clone(),
+            clk[0].clone(),
+            clk[1].clone(),
+        ];
+        self.eval.add_to_relation(RelationEntry::new(
+            self.execution_lookup_elements,
+            (is_padding.clone() - E::F::one()).into(),
+            &exec_tuple,
+        ));
 
         for i in (0..Self::STATE_SIZE).step_by(WORD_SIZE_HALVED) {
             let addr = &addrs[i..i + WORD_SIZE_HALVED];
@@ -104,21 +125,23 @@ impl<E: EvalAtRow> PermutationMemoryCheckEval<'_, E> {
             );
         }
 
-        for (i, (prev_ts, next_ts)) in prev_ts
-            .chunks_exact(WORD_SIZE_HALVED)
-            .zip(next_ts.chunks_exact(WORD_SIZE_HALVED))
-            .enumerate()
-        {
+        for (i, prev_ts_limbs) in prev_ts.chunks_exact(WORD_SIZE_HALVED).enumerate() {
+            let d = &ts_diff[i * WORD_SIZE..(i + 1) * WORD_SIZE];
+            let diff_low = d[0].clone() + d[1].clone() * E::F::from(BaseField::from(1 << 8));
+            let diff_high = d[2].clone() + d[3].clone() * E::F::from(BaseField::from(1 << 8));
             let carry = ts_carries[i].clone();
+
+            self.eval
+                .add_constraint(carry.clone() * (E::F::one() - carry.clone()));
             self.eval.add_constraint(
                 (E::F::one() - is_padding.clone())
-                    * (next_ts[0].clone() + carry.clone() * E::F::from((1 << 16).into())
-                        - prev_ts[0].clone()
-                        - E::F::one()),
+                    * (prev_ts_limbs[0].clone() + diff_low + E::F::one()
+                        - carry.clone() * E::F::from((1 << 16).into())
+                        - clk[0].clone()),
             );
             self.eval.add_constraint(
                 (E::F::one() - is_padding.clone())
-                    * (next_ts[1].clone() - prev_ts[1].clone() - carry.clone()),
+                    * (prev_ts_limbs[1].clone() + diff_high + carry - clk[1].clone()),
             );
         }
 
